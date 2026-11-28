@@ -60,6 +60,11 @@ public final class StageOneInstrumentation extends Instrumentation {
     @Override public void onStart() {
         Context context = getTargetContext(); Bundle result = new Bundle();
         try {
+            if (only.equals("firstRunSetup")) {
+                test(only, () -> result.putString("first_run", FirstRunSetupProbe.run(getContext())));
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
             if (only.equals("releaseUpgradeSeed") || only.equals("releaseUpgradeVerify")) {
                 test(only, () -> result.putString("upgrade_probe", ReleaseUpgradeProbe.run(context, only.equals("releaseUpgradeSeed"))));
                 finish(Activity.RESULT_OK, result);

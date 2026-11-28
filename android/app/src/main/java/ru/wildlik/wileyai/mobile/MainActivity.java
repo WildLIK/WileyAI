@@ -95,6 +95,7 @@ public final class MainActivity extends Activity {
     private boolean resumed, manualWakeSuspended;
     private RuntimeAccess runtimeAccess;
     private FirstRunSetup firstRun;
+    private AlertDialog setupOffer;
     private Runnable setupRefresh = () -> {};
     private TextView setupTrialStatus;
     private final Handler draftHandler = new Handler(Looper.getMainLooper());
@@ -166,13 +167,30 @@ public final class MainActivity extends Activity {
         else if (ReleaseUpdates.OPEN.equals(getIntent().getAction())) showSection("about");
         else if (HandsFreeService.SETTINGS.equals(getIntent().getAction()) || Intent.ACTION_ASSIST.equals(getIntent().getAction())) showSection("assistant");
         else if (incoming != null) showPair(incoming.toString());
-        else if (firstRun.shouldOpen(this)) showSection("setup");
-        else showChat();
+        else if (firstRun.launch() == FirstRunSetup.Launch.OPEN) showSection("setup");
+        else {
+            showChat();
+            offerSetup();
+        }
         if (profileError != null) error(profileError);
-        if (!page.equals("setup")) showDiagnosticNotice();
+        showDiagnosticNotice();
+    }
+
+    private void offerSetup() {
+        if (firstRun.launch() != FirstRunSetup.Launch.OFFER || (setupOffer != null && setupOffer.isShowing())) return;
+        setupOffer = ui.dialog().setTitle("Настроить WileyAI?")
+                .setMessage("Если вы ещё не проходили мастер, он поможет проверить разрешения и выбрать голосовые модели. Его также можно открыть из настроек.")
+                .setPositiveButton("Открыть мастер", (dialog, button) -> openSection("setup"))
+                .setNegativeButton("Пропустить настройку", (dialog, button) -> {
+                    firstRun.finish();
+                    showDiagnosticNotice();
+                })
+                .setCancelable(false)
+                .show();
     }
 
     private void showDiagnosticNotice() {
+        if (firstRun.launch() != FirstRunSetup.Launch.NONE) return;
         if (!getSharedPreferences("wiley-diagnostics",MODE_PRIVATE).getBoolean("notice_shown",false)) {
             getSharedPreferences("wiley-diagnostics",MODE_PRIVATE).edit().putBoolean("notice_shown",true).apply();
             ui.dialog().setTitle("Локальная диагностика").setMessage("WileyAI сохраняет технические события на устройстве до 7 дней, не записывая разговоры, аудио и секреты. Журнал никуда не отправляется автоматически. Его можно отключить или очистить в настройках.")
@@ -186,6 +204,13 @@ public final class MainActivity extends Activity {
         if (MediaPanel.SETTINGS.equals(intent.getAction())) { saveDraft(); showSection("media"); return; }
         if (ReleaseUpdates.OPEN.equals(intent.getAction())) { if (canNavigate()) openSection("about"); return; }
         if (HandsFreeService.SETTINGS.equals(intent.getAction()) || Intent.ACTION_ASSIST.equals(intent.getAction())) { saveDraft(); showSection("assistant"); return; }
+        if (Intent.ACTION_MAIN.equals(intent.getAction()) && intent.hasCategory(Intent.CATEGORY_LAUNCHER)) {
+            if (!page.equals("setup") && firstRun.launch() != FirstRunSetup.Launch.NONE && canNavigate()) {
+                if (firstRun.launch() == FirstRunSetup.Launch.OPEN) showSection("setup");
+                else offerSetup();
+            }
+            return;
+        }
         if (chatting.get() || recognitionBusy()) { error("Сначала завершите текущий ответ или запись и откройте ссылку подключения ещё раз."); return; }
         saveDraft();
         discardRecording();
@@ -545,7 +570,10 @@ public final class MainActivity extends Activity {
             }).setNegativeButton("Отмена", null).show();
     }
     private void openSection(String target) {
-        if (!canNavigate()) return; screenTrail.addLast(page); showSection(target);
+        if (!canNavigate()) return;
+        if (target.equals("setup")) firstRun.step(firstRun.step());
+        screenTrail.addLast(page);
+        showSection(target);
     }
     @Override public void onBackPressed() { handleBack(); }
     private void handleBack() {
