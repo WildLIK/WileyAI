@@ -3982,9 +3982,9 @@ export function App() {
                       busy ||
                       recording ||
                       uploading ||
-                      speaking ||
-                      conversation.active
+                      speaking
                     }
+                    conversationActive={conversation.active}
                   />
                   <EndpointSettings settings={settings} onChange={setSettings} />
                   <div className="card"><h2>Действующий режим разговора</h2>{voicePolicyView()}</div>
