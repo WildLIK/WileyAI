@@ -52,7 +52,17 @@ def test_native_shell_launch_confirms_an_isolated_windowless_helper(tmp_path):
     executable = tmp_path / "VerifiedHelper.exe"
     script = r"$p=[Console]::In.ReadToEnd(); Add-Type -TypeDefinition 'class VerifiedHelper { static void Main() { System.Threading.Thread.Sleep(10000); } }' -OutputAssembly $p -OutputType WindowsApplication"
     powershell = str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
-    subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command", script], input=str(executable), encoding="utf-8", capture_output=True, timeout=15, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+    # Allow for cold compiler startup on Windows CI. Launch verification below
+    # still uses the application's own deadline and process identity checks.
+    subprocess.run(
+        [powershell, "-NoProfile", "-NonInteractive", "-Command", script],
+        input=str(executable),
+        encoding="utf-8",
+        capture_output=True,
+        timeout=45,
+        check=True,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
     try:
         result = launches.application(str(executable), "Изолированный помощник теста")
         assert result.evidence["status"] == "process_started"
