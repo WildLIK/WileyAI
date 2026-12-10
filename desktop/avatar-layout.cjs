@@ -204,15 +204,31 @@ function installAvatarLayout({
     watch(window, view) {
       if (view !== "avatar") return;
       const restoring = saved ? { ...saved } : null;
+      let dragging = false;
+      let pendingMove;
       const changed = () => {
         if (window.isDestroyed()) return;
+        arrange();
         saved = window.getBounds();
         persist();
         sendToWindow(window, "avatar-size", sizeOf(window));
-        arrange();
       };
       window.on("resize", changed);
-      window.on("moved", changed);
+      window.on("will-move", () => {
+        dragging = true;
+      });
+      window.on("moved", () => {
+        dragging = false;
+        changed();
+      });
+      // Programmatic moves (including monitor changes) do not end a native drag.
+      window.on("move", () => {
+        if (dragging || arranging || pendingMove) return;
+        pendingMove = setImmediate(() => {
+          pendingMove = undefined;
+          changed();
+        });
+      });
       window.once("show", () => {
         // Windows adds its invisible resize frame during creation. Apply the
         // measured saved bounds once that frame exists, before DIP rounding.

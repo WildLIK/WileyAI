@@ -133,6 +133,10 @@ test("fairy poses: real chat cues, shared hover poses and global pointer includi
       }),
     ).toBe("Обсудим это подробнее.");
     const tool = await openAvatarTest(app, page);
+    const preview = page.locator(".companion-panel .avatar-stage");
+    await expect(preview).toHaveAttribute("data-ready", "true", {
+      timeout: 20000,
+    });
     tool.on("pageerror", (error) => errors.push(error.message));
     const panel = tool.getByRole("region", {
       name: "Проверка эмоций и жестов",
@@ -148,9 +152,7 @@ test("fairy poses: real chat cues, shared hover poses and global pointer includi
         .getByRole("button", { name: preset.label, exact: true })
         .click();
       await expect(stage).toHaveAttribute("data-pose", preset.gesture);
-      await expect(
-        page.locator(".companion-panel .avatar-stage"),
-      ).toHaveAttribute("data-pose", preset.gesture);
+      await expect(preview).toHaveAttribute("data-pose", preset.gesture);
       await avatar.waitForTimeout(900);
       await stage.locator("canvas").screenshot({
         path: `local/review/avatar-pose-${preset.gesture}.png`,

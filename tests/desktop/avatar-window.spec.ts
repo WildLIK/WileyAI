@@ -127,11 +127,6 @@ test("fairy window resizes by buttons, keyboard and corner drag, persists across
       tool.getByRole("button", { name: "Радость", exact: true }),
     ).toBeEnabled();
     expect((await avatar.locator("canvas").boundingBox())!.height).toBe(height);
-    await app.evaluate(({ BrowserWindow }) => {
-      BrowserWindow.getAllWindows()
-        .find((w) => w.webContents.getURL().endsWith("view=avatar"))!
-        .setPosition(90, 70);
-    });
     const readGeometry = () => app.evaluate(({ BrowserWindow }) => {
       const avatar = BrowserWindow.getAllWindows()
         .find((w) => w.webContents.getURL().endsWith("view=avatar"))!
@@ -140,6 +135,20 @@ test("fairy window resizes by buttons, keyboard and corner drag, persists across
         .find((w) => w.webContents.getURL().endsWith("view=avatar-test"))!
         .getBounds();
       return { avatar, tool };
+    });
+    await app.evaluate(({ BrowserWindow, screen }) => {
+      const windows = BrowserWindow.getAllWindows();
+      const avatar = windows.find((w) =>
+        w.webContents.getURL().endsWith("view=avatar"),
+      )!;
+      const tool = windows.find((w) =>
+        w.webContents.getURL().endsWith("view=avatar-test"),
+      )!;
+      const bounds = avatar.getBounds();
+      const { x, width } = screen.getDisplayMatching(bounds).workArea;
+      // Move over the old control position so the assertion requires a rearrangement.
+      const target = Math.min(tool.getBounds().x, x + width - bounds.width);
+      avatar.setPosition(target, bounds.y);
     });
     await expect.poll(async () => {
       const { avatar, tool } = await readGeometry();
