@@ -62,9 +62,9 @@ async function change(page: Page, mode: "seed" | "new" | "stale") {
       });
     } else {
       const memories = await api("/memories");
-      for (const memory of memories)
-        await api("/memories/" + memory.id, "DELETE");
-      await api("/memories", "POST", { text: "Новое воспоминание" });
+      if (memories.length !== 1) throw new Error("Missing original memory");
+      // Edit the fact. Forgetting it would deliberately prevent restoring it.
+      await api("/memories/" + memories[0].id, "PUT", { text: "Новое воспоминание" });
       await api("/memories", "POST", { text: "Ещё один новый факт" });
       const aliases = await api("/aliases");
       for (const alias of aliases.custom)

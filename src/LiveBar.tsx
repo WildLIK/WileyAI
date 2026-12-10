@@ -11,7 +11,7 @@ export function LiveBar({ states, onCancel }: { states: (LiveStatus | null)[]; o
   const [open, setOpen] = useState(false);
   const ordered = liveOrder(states);
   const [primary, secondary] = ordered;
-  if (!primary) return null;
+  if (!primary) return <div className="live-bar" aria-hidden="true" />;
   return (
     <div className="live-bar">
       <button type="button" className="live-bar-summary" aria-expanded={open}

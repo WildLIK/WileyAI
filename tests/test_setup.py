@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import nullcontext
 import json
 from types import SimpleNamespace
 
@@ -7,7 +8,7 @@ import httpx
 import pytest
 
 from core.api import create_app
-from core import providers
+from core import providers, windows_audio
 from core.config import Settings
 from core.setup import Setup, ProgressUpdate, model_present, speech_readiness
 from core.storage import Store
@@ -112,6 +113,8 @@ def test_no_llm_keeps_provider_settings_and_local_commands(api, monkeypatch):
     def forbidden(config):
         raise AssertionError("The model provider must not be contacted")
     monkeypatch.setattr(providers, "client", forbidden)
+    endpoint = SimpleNamespace(read=lambda: {"volume": 42, "muted": False})
+    monkeypatch.setattr(windows_audio, "endpoint", lambda: nullcontext(endpoint))
     before = api.get("/settings").json()
     updated = api.patch("/setup/settings", json={"llm_enabled": False})
     updated.raise_for_status()
@@ -124,6 +127,7 @@ def test_no_llm_keeps_provider_settings_and_local_commands(api, monkeypatch):
     command.raise_for_status()
     assert "Модель для общения выключена" not in command.text
     assert '"type": "done"' in command.text
+    assert "Громкость Windows: 42%." in command.text
 
 
 def test_speech_settings_reuse_existing_validation(api):
