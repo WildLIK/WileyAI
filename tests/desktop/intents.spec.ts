@@ -8,13 +8,18 @@ import { createServer } from "node:http";
 import { mkdtemp, writeFile, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { localModelEnvironment } from "./model-local";
 
 test("free commands: opt-in, catalog-only model request, durable proposal, local reply, stale path and cancellation", async () => {
   const requests: { messages: { role: string; content: string }[] }[] = [];
   const model = createServer(async (req, res) => {
-    if (req.method === "GET") {
+    if (req.method === "GET" && req.url === "/api/tags") {
       res.setHeader("Content-Type", "application/json");
-      res.end(JSON.stringify({ data: [{ id: "intent-test" }] }));
+      res.end(JSON.stringify({ models: [{ name: "intent-test", size: 1 }] }));
+      return;
+    }
+    if (req.method !== "POST" || req.url !== "/api/chat") {
+      res.writeHead(404).end();
       return;
     }
     const chunks = [];
@@ -25,27 +30,21 @@ test("free commands: opt-in, catalog-only model request, durable proposal, local
     const choice = catalog.find(
       (item: { name: string }) => item.name === "редактор заметок",
     );
-    res.setHeader("Content-Type", "text/event-stream");
-    res.end(
-      "data: " +
-        JSON.stringify({
-          choices: [
-            { delta: { content: JSON.stringify({ candidates: [choice.id] }) } },
-          ],
-        }) +
-        "\n\ndata: [DONE]\n\n",
-    );
+    res.setHeader("Content-Type", "application/x-ndjson");
+    res.end(JSON.stringify({ message: { content: JSON.stringify({ candidates: [choice.id] }) }, done: true }) + "\n");
   });
   await new Promise<void>((resolve) => model.listen(0, "127.0.0.1", resolve));
   const address = model.address();
   if (!address || typeof address === "string") throw new Error("No model port");
   const data = await mkdtemp(join(tmpdir(), "wileyai-intents-"));
+  const modelUrl = `http://127.0.0.1:${address.port}`;
+  const modelEnv = await localModelEnvironment(data, modelUrl);
   const target = join(data, "private-local-notes.exe");
   await writeFile(target, "test placeholder, never executed");
   const launch = () =>
     electron.launch({
       args: ["."],
-      env: { ...process.env, WILEYAI_TEST: "1", WILEYAI_DATA_DIR: data },
+      env: { ...process.env, WILEYAI_TEST: "1", WILEYAI_DATA_DIR: data, ...modelEnv },
     });
   let app = await launch();
   const send = async (page: Page, text: string, expected: string) => {
@@ -78,7 +77,7 @@ test("free commands: opt-in, catalog-only model request, durable proposal, local
           method: "PUT",
           body: JSON.stringify({
             ...settings,
-            provider: "compatible",
+            provider: "ollama",
             base_url,
             model: "intent-test",
           }),
@@ -93,7 +92,7 @@ test("free commands: opt-in, catalog-only model request, durable proposal, local
           }),
         });
       },
-      { base_url: `http://127.0.0.1:${address.port}`, target },
+      { base_url: modelUrl, target },
     );
     await page.reload();
     await page.getByRole("button", { name: "⌘ Команды" }).click();

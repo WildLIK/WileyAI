@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { localModelEnvironment } from "./model-local";
 
 test("repeating model output is stopped without offering to continue the loop", async () => {
   const sentence =
@@ -82,7 +83,7 @@ test("repeating model output is stopped without offering to continue the loop", 
 test("answer length, visible truncation, explicit continuation and independent persona gender", async () => {
   const prompts: {
     messages: { role: string; content: string }[];
-    max_tokens: number;
+    options: { num_predict: number };
   }[] = [];
   const partial =
     Array.from(
@@ -91,38 +92,31 @@ test("answer length, visible truncation, explicit continuation and independent p
     ).join(" ") + " Конец ответа: нужно ли";
   const model = createServer(async (req, res) => {
     if (req.method === "GET") {
-      res.end('{"data":[]}');
+      res.end(JSON.stringify({ models: [{ name: "completion-test", size: 1 }] }));
       return;
     }
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     prompts.push(JSON.parse(Buffer.concat(chunks).toString()));
-    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Content-Type", "application/x-ndjson");
     const content = prompts.length === 1 ? partial : "Продолжение без обрыва.";
-    res.end(
-      "data: " +
-        JSON.stringify({ choices: [{ delta: { content } }] }) +
-        "\n\ndata: " +
-        JSON.stringify({
-          choices: [
-            {
-              delta: {},
-              finish_reason: prompts.length === 1 ? "length" : "stop",
-            },
-          ],
-        }) +
-        "\n\ndata: [DONE]\n\n",
-    );
+    res.end(JSON.stringify({
+      message: { content },
+      done: true,
+      done_reason: prompts.length === 1 ? "length" : "stop",
+    }) + "\n");
   });
   await new Promise<void>((resolve) => model.listen(0, "127.0.0.1", resolve));
   const address = model.address();
   if (!address || typeof address === "string")
     throw new Error("No server port");
   const data = await mkdtemp(join(tmpdir(), "wiley-completion-"));
+  const modelUrl = `http://127.0.0.1:${address.port}`;
+  const modelEnv = await localModelEnvironment(data, modelUrl);
   const launch = () =>
     electron.launch({
       args: ["."],
-      env: { ...process.env, WILEYAI_TEST: "1", WILEYAI_DATA_DIR: data },
+      env: { ...process.env, WILEYAI_TEST: "1", WILEYAI_DATA_DIR: data, ...modelEnv },
     });
   let app = await launch();
   try {
@@ -140,10 +134,10 @@ test("answer length, visible truncation, explicit continuation and independent p
       page.getByLabel("Максимальная длина ответа, токенов", { exact: true }),
     ).toHaveValue("2048");
     await page.getByRole("tab", { name: "Мозг", exact: true }).click();
-    await page.getByLabel("Движок", { exact: true }).selectOption("compatible");
+    await page.getByLabel("Движок", { exact: true }).selectOption("ollama");
     await page
       .getByLabel("Адрес сервера", { exact: true })
-      .fill(`http://127.0.0.1:${address.port}`);
+      .fill(modelUrl);
     await page
       .getByLabel("Идентификатор модели", { exact: true })
       .fill("completion-test");
@@ -161,7 +155,7 @@ test("answer length, visible truncation, explicit continuation and independent p
       page.getByRole("status").filter({ hasText: "достиг лимита" }),
     ).toBeVisible();
     expect(prompts).toHaveLength(1);
-    expect(prompts[0].max_tokens).toBe(2048);
+    expect(prompts[0].options.num_predict).toBe(2048);
     expect(prompts[0].messages[0].content).toContain("женском роде");
     await page
       .getByRole("button", { name: "Продолжить ответ", exact: true })
@@ -209,7 +203,7 @@ test("answer length, visible truncation, explicit continuation and independent p
       .getByRole("button", { name: "Продолжить ответ", exact: true })
       .click();
     await expect.poll(() => prompts.length).toBe(3);
-    expect(prompts[2].max_tokens).toBe(1024);
+    expect(prompts[2].options.num_predict).toBe(1024);
     expect(prompts[2].messages[0].content).toContain("мужском роде");
     await expect(page.getByRole("alert")).toBeHidden();
   } finally {

@@ -3,6 +3,7 @@ import { createServer, type ServerResponse } from "node:http";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { localModelEnvironment } from "./model-local";
 
 test("whole-file reading: animated progress, cancellation, all chunks and final ending persist", async () => {
   let hold = true;
@@ -14,16 +15,16 @@ test("whole-file reading: animated progress, cancellation, all chunks and final 
   const server = createServer(async (req, res) => {
     if (req.method !== "POST") {
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ data: [{ id: "summary-test" }] }));
+      res.end(JSON.stringify({ models: [{ name: "summary-test", size: 1 }] }));
       return;
     }
     let body = "";
     for await (const chunk of req) body += chunk;
-    const { messages, response_format } = JSON.parse(body);
+    const { messages, format } = JSON.parse(body);
     prompts.push(messages);
     const reading = messages[0].content.startsWith("Выбери опорные отрывки");
     const merging = messages[0].content.startsWith("Отбери ключевые отрывки");
-    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.writeHead(200, { "Content-Type": "application/x-ndjson" });
     if (reading && hold) {
       pending = res;
       res.on("close", () => {
@@ -61,8 +62,7 @@ test("whole-file reading: animated progress, cancellation, all chunks and final 
     } else if (
       messages[0].content.startsWith("Составь краткий хронологический пересказ")
     ) {
-      const parts =
-        response_format.json_schema.schema.properties.claims.properties;
+      const parts = format.properties.claims.properties;
       text = JSON.stringify({
         claims: Object.fromEntries(
           Object.entries(parts).map(([key, spec]) => {
@@ -91,24 +91,17 @@ test("whole-file reading: animated progress, cancellation, all chunks and final 
       text =
         "Это история расследования кражи. Здесь доступны выбранные отрывки.";
     }
-    res.write(
-      "data: " +
-        JSON.stringify({ choices: [{ delta: { content: text } }] }) +
-        "\n\n",
-    );
-    res.end(
-      "data: " +
-        JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] }) +
-        "\n\ndata: [DONE]\n\n",
-    );
+    res.end(JSON.stringify({ message: { content: text }, done: true }) + "\n");
   });
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("No test port");
   const data = await mkdtemp(join(tmpdir(), "wiley-document-summary-"));
+  const modelUrl = `http://127.0.0.1:${address.port}`;
+  const modelEnv = await localModelEnvironment(data, modelUrl);
   const app = await electron.launch({
     args: ["--mute-audio", "."],
-    env: { ...process.env, WILEYAI_TEST: "1", WILEYAI_DATA_DIR: data },
+    env: { ...process.env, WILEYAI_TEST: "1", WILEYAI_DATA_DIR: data, ...modelEnv },
   });
   try {
     const page = await app.firstWindow();
@@ -128,20 +121,20 @@ test("whole-file reading: animated progress, cancellation, all chunks and final 
         headers,
         body: JSON.stringify({
           ...config,
-          provider: "compatible",
+          provider: "ollama",
           base_url,
           model: "summary-test",
           speak_answers: false,
         }),
       });
       if (!response.ok) throw new Error("Cannot configure fixture model");
-    }, `http://127.0.0.1:${address.port}`);
+    }, modelUrl);
     const content =
       "НАЧАЛО: кража.\n" +
       "Рейдж идёт по городу и ищет пропавший груз.\n".repeat(2500) +
       "КОНЕЦ: ЗАКАТ-7351, герой вернулся домой.";
     await page
-      .locator('input[type="file"][accept=".txt,.md,.csv,.pdf,.docx"]')
+      .locator('input[type="file"][accept*=".txt"][accept*=".pdf"]')
       .setInputFiles({
         name: "Книга.txt",
         mimeType: "text/plain",

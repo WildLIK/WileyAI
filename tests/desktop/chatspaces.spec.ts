@@ -8,31 +8,39 @@ import { createServer } from "node:http";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { localModelEnvironment } from "./model-local";
 
 test("chats and projects: independent context, create/rename/move/delete, compact layout and saved panels", async () => {
+  const personalFact = "ОБЩИЙ-КОД-121 для личной темы второго чата";
+  const projectFact = "ПРОЕКТ-КОД-747";
+  const projectQuestion = "Какой код был сохранён?";
   const prompts: { messages: { role: string; content: string }[] }[] = [];
   const model = createServer(async (req, res) => {
-    if (req.method === "GET") {
+    if (req.method === "GET" && req.url === "/api/tags") {
       res.setHeader("Content-Type", "application/json");
-      res.end(JSON.stringify({ data: [{ id: "chat-space-test" }] }));
+      res.end(JSON.stringify({ models: [{ name: "chat-space-test", size: 1 }] }));
+      return;
+    }
+    if (req.method !== "POST" || req.url !== "/api/chat") {
+      res.writeHead(404).end();
       return;
     }
     const body = [];
     for await (const chunk of req) body.push(chunk);
     prompts.push(JSON.parse(Buffer.concat(body).toString()));
-    res.setHeader("Content-Type", "text/event-stream");
-    res.end(
-      'data: {"choices":[{"delta":{"content":"Ответ только текущему чату."}}]}\n\ndata: [DONE]\n\n',
-    );
+    res.setHeader("Content-Type", "application/x-ndjson");
+    res.end(JSON.stringify({ message: { content: "Ответ только текущему чату." }, done: true }) + "\n");
   });
   await new Promise<void>((resolve) => model.listen(0, "127.0.0.1", resolve));
   const address = model.address();
   if (!address || typeof address === "string") throw new Error("No model port");
   const data = await mkdtemp(join(tmpdir(), "wileyai-spaces-"));
+  const modelUrl = `http://127.0.0.1:${address.port}`;
+  const modelEnv = await localModelEnvironment(data, modelUrl);
   const launch = () =>
     electron.launch({
       args: ["."],
-      env: { ...process.env, WILEYAI_TEST: "1", WILEYAI_DATA_DIR: data },
+      env: { ...process.env, WILEYAI_TEST: "1", WILEYAI_DATA_DIR: data, ...modelEnv },
     });
   let app = await launch();
   const send = async (page: Page, text: string) => {
@@ -63,7 +71,7 @@ test("chats and projects: independent context, create/rename/move/delete, compac
         method: "PUT",
         body: JSON.stringify({
           ...config,
-          provider: "compatible",
+          provider: "ollama",
           base_url,
           model: "chat-space-test",
         }),
@@ -71,8 +79,8 @@ test("chats and projects: independent context, create/rename/move/delete, compac
       const channel = new BroadcastChannel("wiley-ui");
       channel.postMessage({ type: "settings" });
       channel.close();
-    }, `http://127.0.0.1:${address.port}`);
-    await send(page, "Запомни: ОБЩИЙ-КОД-121");
+    }, modelUrl);
+    await send(page, `Запомни: ${personalFact}`);
     await expect(
       page.getByRole("heading", { name: "Привет, я Уайли." }),
     ).toHaveCount(0);
@@ -110,12 +118,14 @@ test("chats and projects: independent context, create/rename/move/delete, compac
     );
     await expect(page.locator(".message")).toHaveCount(0);
     await expect(page.getByLabel("Сообщение", { exact: true })).toHaveValue("");
-    await send(page, "Что помнишь об этом проекте?");
+    const promptsBeforeProject = prompts.length;
+    await send(page, "Как личная тема связана с этим проектом?");
+    expect(prompts).toHaveLength(promptsBeforeProject + 1);
     expect(JSON.stringify(prompts.at(-1))).not.toContain("ОБЩИЙ-КОД-121");
     expect(JSON.stringify(prompts.at(-1))).not.toContain(
       "Личная тема второго чата",
     );
-    await send(page, "Запомни: ПРОЕКТ-КОД-747");
+    await send(page, `Запомни: ${projectFact}`);
     await page.locator("input[type=file]").setInputFiles({
       name: "project.txt",
       mimeType: "text/plain",
@@ -149,7 +159,9 @@ test("chats and projects: independent context, create/rename/move/delete, compac
     await expect(
       page.getByRole("button", { name: "▤ project.txt", exact: true }),
     ).toHaveCount(0);
-    await send(page, "Продолжим работу в другом чате");
+    const promptsBeforeNextChat = prompts.length;
+    await send(page, projectQuestion);
+    expect(prompts).toHaveLength(promptsBeforeNextChat + 1);
     expect(prompts.at(-1)!.messages[0].content).toContain("ПРОЕКТ-КОД-747");
     expect(JSON.stringify(prompts.at(-1))).not.toContain("ОБЩИЙ-КОД-121");
     expect(JSON.stringify(prompts.at(-1))).not.toContain(
@@ -160,7 +172,7 @@ test("chats and projects: independent context, create/rename/move/delete, compac
       .fill("Черновик проекта");
     await page.getByRole("button", { name: "◎ Память" }).click();
     await expect(page.locator(".memory-entry")).toHaveCount(1);
-    await expect(page.locator(".memory-content")).toHaveText("ПРОЕКТ-КОД-747");
+    await expect(page.locator(".memory-content")).toHaveText(projectFact);
     // Moving history to a project must not copy the general memory into it.
     await page
       .getByRole("button", { name: "Управление чатом «Рабочие идеи»" })
@@ -185,7 +197,7 @@ test("chats and projects: independent context, create/rename/move/delete, compac
     );
     await page
       .getByRole("button", {
-        name: "◈ Продолжим работу в другом чате",
+        name: "◈ " + projectQuestion,
         exact: true,
       })
       .click();
@@ -271,7 +283,7 @@ test("chats and projects: independent context, create/rename/move/delete, compac
     await expect(page.locator(".project-group")).toHaveCount(0);
     await expect(page.getByLabel("Сообщение", { exact: true })).toHaveValue("");
     await page.getByRole("button", { name: "◎ Память" }).click();
-    await expect(page.locator(".memory-content")).toHaveText("ОБЩИЙ-КОД-121");
+    await expect(page.locator(".memory-content")).toHaveText(personalFact);
     await page.getByRole("button", { name: "◈ Общение" }).click();
     await page
       .getByRole("button", { name: "Свернуть левую панель", exact: true })
@@ -297,7 +309,7 @@ test("chats and projects: independent context, create/rename/move/delete, compac
     ).toBeVisible();
     await expect(page.locator(".companion-panel")).toHaveCount(0);
     await expect(page.locator(".message.user .message-text")).toHaveText(
-      "Запомни: ОБЩИЙ-КОД-121",
+      `Запомни: ${personalFact}`,
     );
   } finally {
     await app.close();

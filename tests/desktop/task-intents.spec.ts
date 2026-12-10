@@ -8,6 +8,7 @@ import { createServer } from "node:http";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { localModelEnvironment } from "./model-local";
 
 async function send(page: Page, text: string, expected: string) {
   await page.getByLabel("Сообщение", { exact: true }).fill(text);
@@ -34,14 +35,14 @@ test("natural tasks: structured preview, restart, one confirmation and a persist
   const model = createServer(async (request, response) => {
     if (request.method === "GET") {
       response.setHeader("Content-Type", "application/json");
-      response.end(JSON.stringify({ data: [{ id: "task-fixture" }] }));
+      response.end(JSON.stringify({ models: [{ name: "task-fixture", size: 1 }] }));
       return;
     }
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString());
     let content = "Задачи не изменены.";
-    if (body.response_format) {
+    if (body.format) {
       structured++;
       content = JSON.stringify({
         action: "create",
@@ -56,24 +57,19 @@ test("natural tasks: structured preview, restart, one confirmation and a persist
         reason: "",
       });
     }
-    response.setHeader("Content-Type", "text/event-stream");
-    response.end(
-      "data: " +
-        JSON.stringify({
-          choices: [{ delta: { content }, finish_reason: "stop" }],
-        }) +
-        "\n\ndata: [DONE]\n\n",
-    );
+    response.setHeader("Content-Type", "application/x-ndjson");
+    response.end(JSON.stringify({ message: { content }, done: true }) + "\n");
   });
   await new Promise<void>((resolve) => model.listen(0, "127.0.0.1", resolve));
   const address = model.address();
   if (!address || typeof address === "string")
     throw new Error("Missing model port");
   const data = await mkdtemp(join(tmpdir(), "wiley-task-plans-"));
+  const modelEnv = await localModelEnvironment(data, `http://127.0.0.1:${address.port}`);
   const launch = () =>
     electron.launch({
       args: ["--mute-audio", "."],
-      env: { ...process.env, WILEYAI_TEST: "1", WILEYAI_DATA_DIR: data },
+      env: { ...process.env, WILEYAI_TEST: "1", WILEYAI_DATA_DIR: data, ...modelEnv },
     });
   let app = await launch();
   try {
@@ -98,8 +94,8 @@ test("natural tasks: structured preview, restart, one confirmation and a persist
         headers,
         body: JSON.stringify({
           ...config,
-          provider: "compatible",
-          base_url: `http://127.0.0.1:${port}/v1`,
+          provider: "ollama",
+          base_url: `http://127.0.0.1:${port}`,
           model: "task-fixture",
           task_understanding: true,
         }),

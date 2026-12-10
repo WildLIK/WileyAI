@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { localModelEnvironment } from "./model-local";
 
 test("local roadmap: scoped semantic sources, internet/voice settings and reversible background preferences", async () => {
   const server = createServer(async (req, res) => {
@@ -10,7 +11,7 @@ test("local roadmap: scoped semantic sources, internet/voice settings and revers
     if (req.method === "GET") {
       res.end(
         JSON.stringify({
-          models: [{ name: "embeddinggemma:300m", digest: "fixture-weights" }],
+          models: [{ name: "embeddinggemma:300m", digest: "fixture-weights", size: 1 }],
         }),
       );
       return;
@@ -32,9 +33,10 @@ test("local roadmap: scoped semantic sources, internet/voice settings and revers
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Missing port");
   const data = await mkdtemp(join(tmpdir(), "wiley-roadmap-"));
+  const modelEnv = await localModelEnvironment(data, `http://127.0.0.1:${address.port}`);
   const app = await electron.launch({
     args: ["--mute-audio", "."],
-    env: { ...process.env, WILEYAI_TEST: "1", WILEYAI_DATA_DIR: data },
+    env: { ...process.env, WILEYAI_TEST: "1", WILEYAI_DATA_DIR: data, ...modelEnv },
   });
   try {
     const page = await app.firstWindow();
