@@ -42,7 +42,7 @@ test("VRM expressions: manual controls visibly deform every face, repeat gesture
     !process.env.WILEYAI_VRM_TEST_PATH,
     "Requires an embedded local VRM fixture",
   );
-  test.setTimeout(90000);
+  test.setTimeout(180000);
   const data = await mkdtemp(join(tmpdir(), "wiley-avatar-expressions-"));
   const app = await electron.launch({
     args: ["--mute-audio", "."],

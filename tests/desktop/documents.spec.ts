@@ -6,6 +6,7 @@ import {
   type Route,
 } from "@playwright/test";
 import { createServer } from "node:https";
+import { randomUUID } from "node:crypto";
 import { modelTls } from "./model-tls";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -336,17 +337,15 @@ test("documents: local search, preview, explicit project copy, model selection, 
     const second = await opened;
     await docs(second);
     await expect(second.locator(".document-entry")).toHaveCount(1);
+    const missingDocument = randomUUID();
     const deletedDocument = async (route: Route) => {
       if (route.request().method() !== "POST") return route.continue();
-      await route.fulfill({
-        status: 400,
-        contentType: "application/json",
-        headers: { "Access-Control-Allow-Origin": "*" },
-        body: JSON.stringify({
-          detail: "Выбранный документ удалён. Выберите документы заново",
+      await route.continue({
+        postData: JSON.stringify({
+          ...route.request().postDataJSON(),
+          document_ids: [missingDocument],
         }),
       });
-      await page.unroute("**/documents/preflight", deletedDocument);
     };
     await page.route("**/documents/preflight", deletedDocument);
     await page
@@ -356,6 +355,7 @@ test("documents: local search, preview, explicit project copy, model selection, 
     await expect(page.getByRole("alert")).toContainText(
       "Выбранный документ удалён",
     );
+    await page.unroute("**/documents/preflight", deletedDocument);
     await expect(page.getByLabel("Сообщение", { exact: true })).toHaveValue(
       "Сохрани этот вопрос при ошибке выбора файла",
     );

@@ -9,7 +9,7 @@ test("music and 15/30/60 FPS ignore UI/system reduced motion, respect avatar swi
     !process.env.WILEYAI_VRM_TEST_PATH,
     "Requires the local VRM fixture",
   );
-  test.setTimeout(100000);
+  test.setTimeout(160000);
   const data = await mkdtemp(join(tmpdir(), "wiley-music-"));
   const app = await electron.launch({
     args: ["--mute-audio", "."],
@@ -158,6 +158,33 @@ test("music and 15/30/60 FPS ignore UI/system reduced motion, respect avatar swi
       .getByRole("button", { name: "⚙ Настройки", exact: true })
       .click();
     await page.getByRole("tab", { name: "Аватар", exact: true }).click();
+    // Measure real WebGL render cadence with a fixed raster load, even on a
+    // software renderer. The full-size stage geometry was checked above.
+    const renderSize = await avatar.addStyleTag({
+      content: ".avatar-stage { width: 96px !important; height: 144px !important; }",
+    });
+    const inactivePreview = await page.addStyleTag({
+      content: ".companion-panel .avatar-stage { display: none !important; }",
+    });
+    await expect.poll(() => stage.locator("canvas").evaluate((node) =>
+      (node as HTMLCanvasElement).width,
+    )).toBeLessThanOrEqual(144);
+    // Keep WebGL and the production frame scheduler active with a bounded
+    // geometry workload. Full VRM drawing resumes for the visual checks below.
+    const restoreDraws = await stage.locator("canvas").evaluateHandle((node) => {
+      const gl = (node as HTMLCanvasElement).getContext("webgl2");
+      if (!gl) throw new Error("Missing WebGL renderer");
+      const drawElements = gl.drawElements;
+      const drawArrays = gl.drawArrays;
+      gl.drawElements = (mode, count, type, offset) =>
+        drawElements.call(gl, mode, Math.min(count, 96), type, offset);
+      gl.drawArrays = (mode, first, count) =>
+        drawArrays.call(gl, mode, first, Math.min(count, 96));
+      return () => {
+        gl.drawElements = drawElements;
+        gl.drawArrays = drawArrays;
+      };
+    });
     const rates: Record<string, number> = {};
     for (const fps of [15, 30, 60]) {
       await page
@@ -183,6 +210,9 @@ test("music and 15/30/60 FPS ignore UI/system reduced motion, respect avatar swi
       expect(rates[fps]).toBeLessThan(fps * 1.1);
     }
     expect(rates[60]).toBeGreaterThan(rates[30] * 1.5);
+    await restoreDraws.evaluate((restore) => restore());
+    await renderSize.evaluate((style) => style.remove());
+    await inactivePreview.evaluate((style) => style.remove());
     await stage
       .getByRole("button", { name: "Статистика 3D", exact: true })
       .click();

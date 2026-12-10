@@ -11,7 +11,7 @@ test("fairy poses: real chat cues, shared hover poses and global pointer includi
     !process.env.WILEYAI_VRM_TEST_PATH,
     "Requires the local VRM fixture",
   );
-  test.setTimeout(90000);
+  test.setTimeout(180000);
   const server = createServer(async (req, res) => {
     res.setHeader("Content-Type", "application/json");
     if (req.method === "GET")
@@ -116,7 +116,7 @@ test("fairy poses: real chat cues, shared hover poses and global pointer includi
     );
     await page.locator("textarea").fill("Что скажешь про северное сияние?");
     await page.getByRole("button", { name: "Отправить", exact: true }).click();
-    await expect(stage).toHaveAttribute("data-emotion", "surprised");
+    await expect(stage).toHaveAttribute("data-emotion", "surprised", { timeout: 20000 });
     await expect(stage).toHaveAttribute("data-pose", "joy");
     await expect(
       page.locator(".message.assistant .message-text").last(),

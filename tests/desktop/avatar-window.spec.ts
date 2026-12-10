@@ -69,10 +69,14 @@ test("fairy window resizes by buttons, keyboard and corner drag, persists across
       "true",
       { timeout: 20000 },
     );
-    await app.evaluate(({ BrowserWindow }) => {
-      BrowserWindow.getAllWindows()
-        .find((w) => w.webContents.getURL().endsWith("view=avatar"))!
-        .setBounds({ x: 24, y: 24, width: 420, height: 640 });
+    await app.evaluate(({ BrowserWindow, screen }) => {
+      const window = BrowserWindow.getAllWindows()
+        .find((w) => w.webContents.getURL().endsWith("view=avatar"))!;
+      const area = screen.getDisplayMatching(window.getBounds()).workArea;
+      window.setBounds({
+        x: area.x + 24, y: area.y + 24, width: 420,
+        height: Math.min(640, area.height - 180),
+      });
     });
     const size = () => avatar.evaluate(() => window.wiley.avatarSize());
     await expect.poll(async () => (await size()).width).toBe(420);
