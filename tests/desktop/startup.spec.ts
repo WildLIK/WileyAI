@@ -192,3 +192,28 @@ test("startup: invalid IPC reply shows a readable retry screen and cannot reach 
     await app.close();
   }
 });
+
+test("startup retries one failed read from the local core", async () => {
+  const data = await mkdtemp(join(tmpdir(), "wiley-startup-transport-"));
+  const app = await electron.launch({
+    args: ["--mute-audio", "."],
+    env: { ...process.env, WILEYAI_TEST: "1", WILEYAI_DATA_DIR: data },
+  });
+  try {
+    const page = await app.firstWindow();
+    const ready = page.getByRole("heading", { name: "Привет, я Уайли." });
+    await expect(ready).toBeVisible();
+    let reads = 0;
+    await page.route(/http:\/\/127\.0\.0\.1:\d+\/conversations$/, (route) => {
+      if (route.request().method() !== "GET") return route.continue();
+      reads++;
+      return reads === 1 ? route.abort("connectionreset") : route.continue();
+    });
+    await page.reload();
+    await expect(ready).toBeVisible();
+    expect(reads).toBe(2);
+    await expect(page.getByRole("alert")).toHaveCount(0);
+  } finally {
+    await app.close();
+  }
+});

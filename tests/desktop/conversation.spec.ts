@@ -617,17 +617,20 @@ test("audio devices: selected mic in checks/manual/conversation, selected output
     await mic.selectOption(inputId);
     await speaker.selectOption(outputId);
     await page.getByRole("button", { name: "Сохранить", exact: true }).click();
+    const frameCount = (await audioStats(page)).frames;
+    const meter = page.getByRole("meter", { name: "Уровень микрофона" });
     await page
       .getByRole("button", { name: "Проверить микрофон", exact: true })
       .click();
-    await expect(
-      page.getByRole("meter", { name: "Уровень микрофона" }),
-    ).toBeVisible();
+    await expect(meter).toBeVisible();
     await expect
-      .poll(() =>
-        page
-          .getByRole("meter")
-          .evaluate((meter: HTMLMeterElement) => meter.value),
+      .poll(async () => (await audioStats(page)).frames)
+      .toBeGreaterThan(frameCount);
+    // Measure a full loop of the recorded fixture after the PCM stream begins.
+    await expect
+      .poll(
+        () => meter.evaluate((element: HTMLMeterElement) => element.value),
+        { timeout: 6000, intervals: [100, 250] },
       )
       .toBeGreaterThan(0);
     await page

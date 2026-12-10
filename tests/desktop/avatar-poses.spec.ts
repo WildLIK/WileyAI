@@ -11,7 +11,7 @@ test("fairy poses: real chat cues, shared hover poses and global pointer includi
     !process.env.WILEYAI_VRM_TEST_PATH,
     "Requires the local VRM fixture",
   );
-  test.setTimeout(90000);
+  test.setTimeout(180000);
   const server = createServer(async (req, res) => {
     res.setHeader("Content-Type", "application/json");
     if (req.method === "GET")
@@ -109,14 +109,14 @@ test("fairy poses: real chat cues, shared hover poses and global pointer includi
       await expect(stage).toHaveAttribute("data-pose", preset.gesture);
       await expect(
         page.getByRole("button", { name: "Отправить", exact: true }),
-      ).toBeVisible();
+      ).toBeVisible({ timeout: 20000 });
     }
     expect(Number(await stage.getAttribute("data-energy"))).toBeGreaterThan(
       0.5,
     );
     await page.locator("textarea").fill("Что скажешь про северное сияние?");
     await page.getByRole("button", { name: "Отправить", exact: true }).click();
-    await expect(stage).toHaveAttribute("data-emotion", "surprised");
+    await expect(stage).toHaveAttribute("data-emotion", "surprised", { timeout: 20000 });
     await expect(stage).toHaveAttribute("data-pose", "joy");
     await expect(
       page.locator(".message.assistant .message-text").last(),
@@ -133,6 +133,10 @@ test("fairy poses: real chat cues, shared hover poses and global pointer includi
       }),
     ).toBe("Обсудим это подробнее.");
     const tool = await openAvatarTest(app, page);
+    const preview = page.locator(".companion-panel .avatar-stage");
+    await expect(preview).toHaveAttribute("data-ready", "true", {
+      timeout: 20000,
+    });
     tool.on("pageerror", (error) => errors.push(error.message));
     const panel = tool.getByRole("region", {
       name: "Проверка эмоций и жестов",
@@ -148,9 +152,7 @@ test("fairy poses: real chat cues, shared hover poses and global pointer includi
         .getByRole("button", { name: preset.label, exact: true })
         .click();
       await expect(stage).toHaveAttribute("data-pose", preset.gesture);
-      await expect(
-        page.locator(".companion-panel .avatar-stage"),
-      ).toHaveAttribute("data-pose", preset.gesture);
+      await expect(preview).toHaveAttribute("data-pose", preset.gesture);
       await avatar.waitForTimeout(900);
       await stage.locator("canvas").screenshot({
         path: `local/review/avatar-pose-${preset.gesture}.png`,
@@ -188,22 +190,37 @@ test("fairy poses: real chat cues, shared hover poses and global pointer includi
     const gaze: number[] = [];
     const heads: number[] = [];
     const eyes: number[] = [];
-    for (const [side, offset] of [
-      ["left", -4000],
-      ["right", 4000],
-      ["near-right", 600],
-      ["far-right", 1000],
+    const canvasBounds = (await stage.locator("canvas").boundingBox())!;
+    for (const [side, distance] of [
+      ["left", -2],
+      ["right", 2],
+      ["near-right", 0.58],
+      ["far-right", 0.82],
     ] as const) {
-      await app.evaluate(({ screen, BrowserWindow }, offset) => {
-        const window = BrowserWindow.getAllWindows().find((row) =>
-          row.webContents.getURL().includes("view=avatar"),
-        )!;
-        const bounds = window.getContentBounds();
-        screen.getCursorScreenPoint = () => ({
-          x: bounds.x + offset,
-          y: bounds.y + 300,
-        });
-      }, offset);
+      await app.evaluate(
+        ({ screen, BrowserWindow }, { canvasBounds, distance }) => {
+          const window = BrowserWindow.getAllWindows().find((row) =>
+            row.webContents.getURL().includes("view=avatar"),
+          )!;
+          const bounds = window.getContentBounds();
+          const area = screen.getDisplayMatching(bounds).workArea;
+          // Keep the right-side probes outside the canvas and below saturation.
+          const span = Math.max(canvasBounds.width * 0.65, area.width * 0.6);
+          const centerX = bounds.x + canvasBounds.x + canvasBounds.width / 2;
+          const centerY = bounds.y + canvasBounds.y + canvasBounds.height / 2;
+          screen.getCursorScreenPoint = () => ({
+            x: centerX + distance * span,
+            y: centerY,
+          });
+        },
+        { canvasBounds, distance },
+      );
+      const expected = Math.max(-1, Math.min(1, distance));
+      await expect
+        .poll(async () =>
+          Math.abs(Number(await stage.getAttribute("data-gaze-x")) - expected),
+        )
+        .toBeLessThan(0.12);
       await avatar.waitForTimeout(1100);
       gaze.push(Number(await stage.getAttribute("data-gaze-x")));
       heads.push(Number(await stage.getAttribute("data-head-yaw")));

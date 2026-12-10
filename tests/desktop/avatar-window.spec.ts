@@ -69,10 +69,14 @@ test("fairy window resizes by buttons, keyboard and corner drag, persists across
       "true",
       { timeout: 20000 },
     );
-    await app.evaluate(({ BrowserWindow }) => {
-      BrowserWindow.getAllWindows()
-        .find((w) => w.webContents.getURL().endsWith("view=avatar"))!
-        .setBounds({ x: 24, y: 24, width: 420, height: 640 });
+    await app.evaluate(({ BrowserWindow, screen }) => {
+      const window = BrowserWindow.getAllWindows()
+        .find((w) => w.webContents.getURL().endsWith("view=avatar"))!;
+      const area = screen.getDisplayMatching(window.getBounds()).workArea;
+      window.setBounds({
+        x: area.x + 24, y: area.y + 24, width: 420,
+        height: Math.min(640, area.height - 180),
+      });
     });
     const size = () => avatar.evaluate(() => window.wiley.avatarSize());
     await expect.poll(async () => (await size()).width).toBe(420);
@@ -123,12 +127,7 @@ test("fairy window resizes by buttons, keyboard and corner drag, persists across
       tool.getByRole("button", { name: "Радость", exact: true }),
     ).toBeEnabled();
     expect((await avatar.locator("canvas").boundingBox())!.height).toBe(height);
-    await app.evaluate(({ BrowserWindow }) => {
-      BrowserWindow.getAllWindows()
-        .find((w) => w.webContents.getURL().endsWith("view=avatar"))!
-        .setPosition(90, 70);
-    });
-    const geometry = await app.evaluate(({ BrowserWindow }) => {
+    const readGeometry = () => app.evaluate(({ BrowserWindow }) => {
       const avatar = BrowserWindow.getAllWindows()
         .find((w) => w.webContents.getURL().endsWith("view=avatar"))!
         .getBounds();
@@ -137,10 +136,25 @@ test("fairy window resizes by buttons, keyboard and corner drag, persists across
         .getBounds();
       return { avatar, tool };
     });
-    expect(
-      geometry.avatar.x + geometry.avatar.width <= geometry.tool.x ||
-        geometry.tool.x + geometry.tool.width <= geometry.avatar.x,
-    ).toBe(true);
+    await app.evaluate(({ BrowserWindow, screen }) => {
+      const windows = BrowserWindow.getAllWindows();
+      const avatar = windows.find((w) =>
+        w.webContents.getURL().endsWith("view=avatar"),
+      )!;
+      const tool = windows.find((w) =>
+        w.webContents.getURL().endsWith("view=avatar-test"),
+      )!;
+      const bounds = avatar.getBounds();
+      const { x, width } = screen.getDisplayMatching(bounds).workArea;
+      // Move over the old control position so the assertion requires a rearrangement.
+      const target = Math.min(tool.getBounds().x, x + width - bounds.width);
+      avatar.setPosition(target, bounds.y);
+    });
+    await expect.poll(async () => {
+      const { avatar, tool } = await readGeometry();
+      return avatar.x + avatar.width <= tool.x || tool.x + tool.width <= avatar.x;
+    }, { timeout: 15000 }).toBe(true);
+    const geometry = await readGeometry();
     await mkdir("local/review", { recursive: true });
     await avatar.screenshot({
       path: "local/review/avatar-window-resized.png",
