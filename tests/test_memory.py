@@ -157,11 +157,14 @@ def test_message_context_is_versioned_and_forgetting_removes_search_and_links(tm
 
 def test_api_proposals_are_not_context_until_accepted_and_can_be_disabled(tmp_path, monkeypatch):
     captures = []
-    async def fake_chat(settings, messages):
+    async def fake_chat(settings, messages, **options):
         captures.append(messages)
         yield "Давай обсудим."
     monkeypatch.setattr(providers, "chat", fake_chat)
     monkeypatch.setattr(providers, "get_key", lambda settings: "")
+    async def verified_local(settings, root):
+        return True
+    monkeypatch.setattr("core.memory_privacy.verified_local", verified_local)
     token = "memory-test-token-0123456789abcdef"
     with TestClient(create_app(tmp_path, token), headers={"Authorization": "Bearer " + token}) as api:
         api.post("/chat", json={"text": "Я предпочитаю короткие ответы"})

@@ -47,6 +47,12 @@ final class DiagnosticLog {
  static void start(){if(app==null||enabled)return;writeFailed=false;session=sessionId();app.getSharedPreferences(PREF,0).edit().putBoolean(ENABLED,true).putLong("started_at",System.currentTimeMillis()).putLong("stopped_at",0).apply();enabled=true;event(DiagnosticJournal.Event.SESSION_START,0);}
  static void stop(){if(app==null||!enabled)return;event(DiagnosticJournal.Event.SESSION_STOP,0);enabled=false;app.getSharedPreferences(PREF,0).edit().putBoolean(ENABLED,false).putLong("stopped_at",System.currentTimeMillis()).apply();}
  static void event(DiagnosticJournal.Event event,long value){event(event,value,0);}
+ static void lifecycle(DiagnosticJournal.Event event,int value){
+  if(!enabled())return;
+  android.util.Log.i("WileyVis",event.name()+" elapsed_ms="+SystemClock.elapsedRealtime()
+      +" pid="+android.os.Process.myPid()+" value="+value);
+  event(event,value);
+ }
  static void event(DiagnosticJournal.Event event,long value,long turn){if(!enabled()||app==null)return;Context c=app;long stamp=System.currentTimeMillis(),id=session;lastEvent=stamp;boolean sampleIndex=event==DiagnosticJournal.Event.WAKE_TURN_LINK||event==DiagnosticJournal.Event.WAKE_CANDIDATE_AT_MS||event==DiagnosticJournal.Event.WAKE_DETECTION_SAMPLE||event==DiagnosticJournal.Event.PCM_BOUNDARY_SAMPLE;long safe=Math.max(-1,sampleIndex?value:Math.min(value,1000000000L));IO.execute(()->{try{journal(c).append(stamp,id,event,safe,turn);}catch(Exception ignored){writeFailed=true;}});}
  static void clear(Runnable finished){Context c=app;if(c==null)return;IO.execute(()->{try{journal(c).clear();java.nio.file.Files.deleteIfExists(c.getCacheDir().toPath().resolve("wileyai-diagnostic-share.txt"));lastEvent=0;writeFailed=false;}catch(Exception ignored){writeFailed=true;}new Handler(Looper.getMainLooper()).post(finished);});}
  static void preview(Consumer<String> done){Context c=app;if(c==null)return;IO.execute(()->{String text;try{text=report(c);}catch(Exception e){text="Не удалось подготовить журнал. Попробуйте ещё раз.";}String value=text;new Handler(Looper.getMainLooper()).post(()->done.accept(value));});}
@@ -100,6 +106,14 @@ final class DiagnosticLog {
   out.append("Устройство: ").append(safe(Build.MANUFACTURER)).append(" / ").append(safe(Build.MODEL)).append("\nAndroid: ").append(safe(Build.VERSION.RELEASE)).append(" API ").append(Build.VERSION.SDK_INT).append("\nABI: ");for(String abi:Build.SUPPORTED_ABIS)out.append(safe(abi)).append(' ');
   out.append("\nСтраница памяти, байт: ").append(page<0?"недоступно":Long.toString(page)).append("\nДоступно RAM, МиБ: ").append(mem.availMem/1048576).append("\nЭнергосбережение: ").append(((PowerManager)c.getSystemService(Context.POWER_SERVICE)).isPowerSaveMode()).append("\n");
   VoiceTelemetry.Snapshot voice=VoiceTelemetry.snapshot();
+  out.append("Арбитраж звука: ").append(HandsFreeService.audioStatus()).append('\n');
+  out.append("Голосовая активация · состояние: ").append(HandsFreeService.activationState(c))
+      .append("; Binder VIS выдан: ").append(WileyVoiceService.binderProvided())
+      .append("; VIS инициализирован onReady: ").append(WileyVoiceService.ready())
+      .append("; foreground: ").append(HandsFreeService.foreground())
+      .append("; поколение: ").append(HandsFreeService.activationGeneration())
+      .append("; AudioRecord owners (mask): ").append(VoiceTelemetry.ownerMask())
+      .append("; свежий PCM: ").append(VoiceTelemetry.wakeFramesRecent(android.os.SystemClock.elapsedRealtime())).append('\n');
   out.append("WileyAI: ").append(BuildConfig.VERSION_NAME).append(" code ").append(BuildConfig.VERSION_CODE).append("\nSTT: ").append(speech).append("; Vosk установлен: ").append(vosk).append("; GigaAM установлен: ").append(giga).append("\nLLM Qwen файл: ").append(llm).append("; размер МиБ: ").append(llmMiB<0?"неизвестно":Long.toString(llmMiB)).append("; источник: ").append(source).append("\nTTS: ").append(p.getString("offline_engine","").isEmpty()?"системный":"выбранный движок").append("\nФоновый вызов — настройка: ").append(p.getBoolean("handsfree_enabled",false)).append("; служба в процессе приложения: ").append(HandsFreeService.running()).append("; WakeEngine запущен: ").append(voice.wakeRunning()).append("; захват WakeEngine активен: ").append(voice.wakeCaptureActive()).append("; активных AudioRecord WileyAI: ").append(voice.captureCount()).append("; фраза вызова: ").append(WakePhrase.label(p.getString("wake_phrase",WakeSettings.defaultPhrase(c)))).append("\nРазрешение микрофона: ").append(mic).append("; уведомления: ").append(notifications).append("; роль помощника: ").append(role).append("; служба Accessibility включена: ").append(access).append("\n");
   out.append("ID сборки: ").append(BuildConfig.BUILD_ID).append('-').append(BuildConfig.BUILD_TYPE)
       .append("\nGit commit: ").append(BuildConfig.GIT_COMMIT).append("\nИзменения поверх Git commit: ").append(BuildConfig.GIT_DIRTY)
@@ -116,6 +130,7 @@ final class DiagnosticLog {
       .append("\nГолос TTS: ").append(modelId(p.getString("offline_voice","")))
       .append("\nСкорость TTS: ").append(p.getFloat("offline_voice_rate",1.0f))
       .append("\nВысота TTS: ").append(p.getFloat("offline_voice_pitch",1.0f)).append('\n');
+  out.append(MemoryRepository.diagnosticSummary(c)).append('\n');
   out.append("Запись: ").append(enabled()?"включена":"остановлена").append("; журнал, байт: ").append(bytes).append("; событий: ").append(lines.size()).append("\n");
   out.append(DiagnosticFormatter.events(lines));
   if (Build.VERSION.SDK_INT >= 30) {

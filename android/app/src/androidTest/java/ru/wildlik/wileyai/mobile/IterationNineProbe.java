@@ -40,7 +40,9 @@ final class IterationNineProbe {
     static void parsers()throws Exception{
         String video="var ytInitialData = {\"contents\":[{\"videoRenderer\":{\"videoId\":\"aqz-KE-bpKQ\",\"title\":{\"runs\":[{\"text\":\"Big {Buck} \\\"Bunny\\\"\"}]},\"ownerText\":{\"simpleText\":\"Blender\"}}},{\"videoRenderer\":{\"videoId\":\"aqz-KE-bpKQ\",\"title\":{\"simpleText\":\"Duplicate\"}}},{\"videoRenderer\":{\"videoId\":\"bad;id\",\"title\":{\"simpleText\":\"Bad\"}}}]} ;";
         List<YoutubeSearch.Video> videos=YoutubeSearch.parse(video);check(videos.size()==1);check(videos.get(0).title().equals("Big {Buck} \"Bunny\""));check(YoutubeSearch.parse("consent page").isEmpty());
-        JSONObject payload=CloudChat.payload("qwen-test",Arrays.asList(new LocalChatRepository.Message("user","Привет")));check(!payload.has("tools"));check(payload.getJSONArray("messages").getJSONObject(1).getString("content").equals("Привет"));
+        JSONObject payload=CloudChat.payload("qwen-test",Arrays.asList(new LocalChatRepository.Message("user","LOCAL_PRIVATE_CONTEXT"),
+            new LocalChatRepository.Message("assistant","LOCAL_PRIVATE_REPLY"),new LocalChatRepository.Message("user","Привет")));
+        check(!payload.has("tools")&&!payload.toString().contains("LOCAL_PRIVATE_"));check(payload.getJSONArray("messages").getJSONObject(1).getString("content").equals("Привет"));
         for(String endpoint:new String[]{"http://example.com/v1","https://user:pass@example.com/v1","https://example.com/v1?token=secret","https://example.com/#frag"}){boolean rejected=false;try{CloudChat.validate(new JSONObject().put("endpoint",endpoint).put("model","qwen").put("key",""));}catch(Exception expected){rejected=true;}check(rejected);}
         CloudChat.validate(new JSONObject().put("endpoint","https://example.com/v1").put("model","qwen-3").put("key","test"));
         check(CloudChat.httpError(429).contains("лимит"));check(CloudChat.httpError(302).contains("перенаправляет"));
@@ -50,11 +52,27 @@ final class IterationNineProbe {
         JSONObject report=new JSONObject().put("results",result.get().size()).put("public_query_only",true);if(!result.get().isEmpty())report.put("first_id",result.get().get(0).id()).put("first_title",result.get().get(0).title());return report.toString();
     }
     static void cloudTransport(Instrumentation runner,Context context)throws Exception{
+        runner.runOnMainSync(()->{
+            var endpoint=new android.widget.EditText(context);
+            var key=new android.widget.EditText(context);
+            endpoint.setText("https://first.example.test/v1");
+            CloudPanel.clearKeyWhenEndpointChanges(endpoint,key);
+            key.setText("fixture_unsaved_key");
+            endpoint.setText("https://second.example.test/v1");
+            check(key.length()==0);
+            key.setText("fixture_second_key");
+            check(key.getText().toString().equals("fixture_second_key"));
+        });
         SettingsRepository isolated=new SettingsRepository(context,"cloud-iteration-nine");isolated.preferences.edit().clear().commit();
         try{
-            JSONObject config=new JSONObject().put("endpoint","https://example.com/v1").put("model","qwen-test").put("key","test_secret_123");isolated.saveCloud(config);
-            check(!isolated.preferences.getString("cloud_connection","").contains("test_secret_123"));check(isolated.readCloud().getString("key").equals("test_secret_123"));check(!isolated.preferences.getBoolean("cloud_enabled",true));
-            isolated.preferences.edit().putBoolean("cloud_enabled",true).commit();
+            var first=isolated.saveCloudProfile(null,"Fixture One","https://example.com/v1","qwen-test","test_secret_123",false);
+            var second=isolated.saveCloudProfile(null,"Fixture Two","https://second.example.com/v1","qwen-test","fixture_second_key",false);
+            check(isolated.readCloud()==null&&!isolated.preferences.getBoolean("cloud_enabled",false));
+            check(!isolated.preferences.getString("cloud_profiles_v1","").contains("test_secret_123"));
+            isolated.enableCloudProfile(second);String prior=isolated.cloudStamp();
+            check(isolated.readCloud().getString("key").equals("fixture_second_key"));
+            isolated.enableCloudProfile(first);
+            check(!isolated.cloudCurrent(prior)&&isolated.readCloud().getString("key").equals("test_secret_123"));
             for(int status:new int[]{200,302,401,429}){
                 AtomicInteger calls=new AtomicInteger();AtomicReference<FakeConnection> connection=new AtomicReference<>();
                 CloudChat chat=new CloudChat(isolated,address->{check(address.equals("https://example.com/v1/chat/completions"));calls.incrementAndGet();FakeConnection fake=new FakeConnection(status);connection.set(fake);return fake;});
@@ -66,6 +84,23 @@ final class IterationNineProbe {
                     if(status==200)check(answer.get().equals("Готова"));else check(answer.get()==null&&error.get()!=null);
                 }finally{runner.runOnMainSync(chat::close);}
             }
+            AtomicReference<FakeConnection> switched=new AtomicReference<>();
+            CloudChat switching=new CloudChat(isolated,address->{
+                check(address.equals("https://example.com/v1/chat/completions"));
+                try{isolated.enableCloudProfile(second);}catch(Exception failed){throw new java.io.IOException(failed);}
+                FakeConnection fake=new FakeConnection(200);switched.set(fake);return fake;
+            });
+            CountDownLatch finished=new CountDownLatch(1);
+            AtomicReference<String> rejected=new AtomicReference<>();
+            try{
+                runner.runOnMainSync(()->switching.generate(Arrays.asList(new LocalChatRepository.Message("user","Нейтральный устаревший запрос")),new LocalLlm.Listener(){
+                    public void state(String value){}public void partial(String value){}public void done(String value,boolean stopped){}
+                    public void error(String value){rejected.set(value);}public void finished(){finished.countDown();}
+                }));
+                check(finished.await(5,TimeUnit.SECONDS));
+                check(rejected.get()!=null&&switched.get()!=null&&switched.get().body.size()==0);
+                check(isolated.readCloud().getString("key").equals("fixture_second_key"));
+            }finally{runner.runOnMainSync(switching::close);}
         }finally{isolated.preferences.edit().clear().commit();}
     }
     private static final class FakeConnection extends java.net.HttpURLConnection{

@@ -104,7 +104,7 @@ def test_backup_series_validation_and_v8_compatibility(tmp_path):
     store = Store(tmp_path)
     event = Calendar(store).save(body(reminder_minutes=0))
     archive = json.loads(Backups(store).export())
-    assert archive["version"] == 11
+    assert archive["version"] == 12
     assert parse(encode(archive)).data.calendar_events[0].recurrence
     archive["version"] = 8
     with pytest.raises(ValueError): parse(encode(archive))

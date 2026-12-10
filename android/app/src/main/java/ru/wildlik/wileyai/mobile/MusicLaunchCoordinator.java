@@ -27,6 +27,10 @@ final class MusicLaunchCoordinator {
         boolean done,dispatched,catalogStarted; Runnable cancelBrowser,cancelCatalog;MusicCatalogSelector.Selection selection;MediaController catalogController;MediaController.Callback catalogObserver;
         final Runnable poll=this::check; final Runnable watchdog=this::watch;final Runnable verify=this::verifyCatalog;
         final MediaSessionManager.OnActiveSessionsChangedListener listener=controllers->check();
+        final PhoneActionReply forwarding = new PhoneActionReply(){
+            @Override public void result(String display,String spoken){complete(display,spoken);}
+            @Override public void confirmed(String display,String spoken){complete(display,spoken,true);}
+        };
         Job(Context context,String pkg,String request,Consumer<Intent> launch,BooleanSupplier active,PhoneActionReply reply){this.context=context;this.pkg=pkg;this.request=request;this.launch=launch;this.active=active;this.reply=reply;manager=(MediaSessionManager)context.getSystemService(Context.MEDIA_SESSION_SERVICE);}
         void start(){
             main.postDelayed(watchdog,200);
@@ -52,7 +56,7 @@ final class MusicLaunchCoordinator {
         void resumeLegacy(){
             if(!active.getAsBoolean()){finish(null);return;}
             dispatched=true;try{manager.removeOnActiveSessionsChangedListener(listener);}catch(RuntimeException ignored){}
-            Runnable cancel=MusicResume.connect(context,pkg,request,()->!done&&active.getAsBoolean()&&SystemClock.elapsedRealtime()<deadline,(display,spoken)->complete(display,spoken));
+            Runnable cancel=MusicResume.connect(context,pkg,request,()->!done&&active.getAsBoolean()&&SystemClock.elapsedRealtime()<deadline,forwarding);
             cancelBrowser=cancel;if(done)cancel.run();
         }
         void startCatalog(boolean allowLegacy){
@@ -75,13 +79,13 @@ final class MusicLaunchCoordinator {
                 if(matches.size()>1){finish("У плеера несколько медиасессий. Выберите музыку в приложении.");return;}
                 if(matches.size()==1){
                     MediaController c=matches.get(0);PlaybackState state=c.getPlaybackState();MediaMetadata meta=c.getMetadata();
-                    if(state!=null && state.getState()==PlaybackState.STATE_PLAYING){complete(PlayerControl.describe(context,c),"Музыка уже играет.");return;}
+                    if(state!=null && state.getState()==PlaybackState.STATE_PLAYING){complete(PlayerControl.describe(context,c),"Музыка уже играет.",true);return;}
                     boolean hasTrack=meta!=null && (nonempty(meta.getString(MediaMetadata.METADATA_KEY_MEDIA_ID))||nonempty(meta.getString(MediaMetadata.METADATA_KEY_TITLE)));
                     if(state!=null && state.getState()==PlaybackState.STATE_ERROR){finish("Плеер сообщил ошибку воспроизведения.");return;}
                     boolean ready=state!=null&&(state.getState()==PlaybackState.STATE_PAUSED||state.getState()==PlaybackState.STATE_STOPPED);
                     if(ready && hasTrack && (state.getActions()&(PlaybackState.ACTION_PLAY|PlaybackState.ACTION_PLAY_PAUSE))!=0){
                         dispatched=true; removeListener();
-                        PlayerControl.operate(context,c,"play",request,(display,spoken)->complete(display,spoken));return;
+                        PlayerControl.operate(context,c,"play",request,forwarding);return;
                     }
                 }
                 if(selection!=null){playCatalog();if(done||dispatched)return;}
@@ -95,29 +99,35 @@ final class MusicLaunchCoordinator {
         }
         void playCatalog(){
             MediaController c=selection.controller;PlaybackState state=c.getPlaybackState();
-            if(state!=null&&state.getState()==PlaybackState.STATE_PLAYING){complete(PlayerControl.describe(context,c),"Музыка уже играет.");return;}
+            if(state!=null&&state.getState()==PlaybackState.STATE_PLAYING){complete(PlayerControl.describe(context,c),"Музыка уже играет.",true);return;}
             if(state!=null&&(state.getState()==PlaybackState.STATE_BUFFERING||state.getState()==PlaybackState.STATE_CONNECTING))return;
             if(state!=null&&state.getState()==PlaybackState.STATE_ERROR){finish("Плеер сообщил ошибку воспроизведения.");return;}
             MediaMetadata existing=c.getMetadata();boolean hasTrack=existing!=null&&(nonempty(existing.getString(MediaMetadata.METADATA_KEY_MEDIA_ID))||nonempty(existing.getString(MediaMetadata.METADATA_KEY_TITLE)));
             if(hasTrack&&state!=null&&(state.getState()==PlaybackState.STATE_PAUSED||state.getState()==PlaybackState.STATE_STOPPED)&&(state.getActions()&(PlaybackState.ACTION_PLAY|PlaybackState.ACTION_PLAY_PAUSE))!=0){
-                dispatched=true;removeListener();PlayerControl.operate(context,c,"play",request,(display,spoken)->complete(display,spoken));return;
+                dispatched=true;removeListener();PlayerControl.operate(context,c,"play",request,forwarding);return;
             }
             if(selection.id==null){finish("Плеер не предоставил однозначный музыкальный микс. Выберите музыку в приложении.");return;}
             if(!active.getAsBoolean()){finish(null);return;}
             catalogController=c;catalogObserver=new MediaController.Callback(){@Override public void onPlaybackStateChanged(PlaybackState ignored){verifyCatalog();}@Override public void onSessionDestroyed(){finish("Медиасессия завершилась; воспроизведение не подтверждено.");}};
-            try{c.registerCallback(catalogObserver,main);PlaybackState latest=c.getPlaybackState();if(latest!=null&&latest.getState()==PlaybackState.STATE_PLAYING){complete(PlayerControl.describe(context,c),"Музыка уже играет.");return;}dispatched=true;removeListener();c.getTransportControls().playFromMediaId(selection.id,null);verifyCatalog();}
+            try{c.registerCallback(catalogObserver,main);PlaybackState latest=c.getPlaybackState();if(latest!=null&&latest.getState()==PlaybackState.STATE_PLAYING){complete(PlayerControl.describe(context,c),"Музыка уже играет.",true);return;}dispatched=true;removeListener();c.getTransportControls().playFromMediaId(selection.id,null);verifyCatalog();}
             catch(RuntimeException e){finish("Плеер не принял запрос на запуск микса.");}
         }
         void verifyCatalog(){
             if(done||catalogController==null)return;main.removeCallbacks(verify);
-            try{PlaybackState state=catalogController.getPlaybackState();if(state!=null&&state.getState()==PlaybackState.STATE_PLAYING){complete(PlayerControl.describe(context,catalogController),"Включаю музыку.");return;}if(state!=null&&state.getState()==PlaybackState.STATE_ERROR){finish("Плеер сообщил ошибку воспроизведения.");return;}main.postDelayed(verify,200);}
+            try{PlaybackState state=catalogController.getPlaybackState();if(state!=null&&state.getState()==PlaybackState.STATE_PLAYING){complete(PlayerControl.describe(context,catalogController),"Включаю музыку.",true);return;}if(state!=null&&state.getState()==PlaybackState.STATE_ERROR){finish("Плеер сообщил ошибку воспроизведения.");return;}main.postDelayed(verify,200);}
             catch(RuntimeException e){finish("Связь с плеером потеряна; воспроизведение не подтверждено.");}
         }
         void finish(String text){complete(text,text);}
         void removeListener(){try{manager.removeOnActiveSessionsChangedListener(listener);}catch(RuntimeException ignored){}}
         void complete(String display,String spoken){
+            complete(display,spoken,false);
+        }
+        void complete(String display,String spoken,boolean verified){
             if(done)return;done=true;main.removeCallbacks(poll);main.removeCallbacks(verify);main.removeCallbacks(watchdog);if(cancelBrowser!=null)cancelBrowser.run();if(cancelCatalog!=null)cancelCatalog.run();if(catalogController!=null&&catalogObserver!=null)try{catalogController.unregisterCallback(catalogObserver);}catch(RuntimeException ignored){}removeListener();if(pending==this)pending=null;
-            if(display!=null&&active.getAsBoolean())reply.result(display,spoken);
+            if(display!=null&&active.getAsBoolean()){
+                if(verified)reply.confirmed(display,spoken);
+                else reply.result(display,spoken);
+            }
         }
         static boolean nonempty(String s){return s!=null&&!s.trim().isEmpty();}
     }

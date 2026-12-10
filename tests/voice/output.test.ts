@@ -28,6 +28,44 @@ test("bounds a long sentence and discards markup-only pieces", () => {
   );
 });
 
+test("private reasoning and tool blocks split across deltas never reach synthesis", async () => {
+  const spoken: string[] = [];
+  const output = new SpeechOutput(
+    async (text) => {
+      spoken.push(text);
+      return text;
+    },
+    async () => {},
+  );
+  output.push("Видимое начало. <thi");
+  await tick();
+  assert.deepEqual(spoken, ["Видимое начало."]);
+  output.push("nk>Скрытое объяснение. <tool_");
+  output.push("call>Внутренний вызов.</tool_call></th");
+  await tick();
+  assert.deepEqual(spoken, ["Видимое начало."]);
+  output.push("ink> Видимый конец. <analysis>Недописанное скрытое сообщение.");
+  output.finish(
+    "Видимое начало. <think>Скрытое объяснение. <tool_call>Внутренний вызов.</tool_call></think> Видимый конец. <analysis>Недописанное скрытое сообщение.",
+  );
+  await output.done;
+  assert.equal(spoken.join(" "), "Видимое начало. Видимый конец.");
+});
+
+test("ordinary standalone speech keeps comparison symbols", async () => {
+  const spoken: string[] = [];
+  const output = new SpeechOutput(
+    async (text) => {
+      spoken.push(text);
+      return text;
+    },
+    async () => {},
+  );
+  output.whole("Сравнение: 2 < 3 и 4 > 3.");
+  await output.done;
+  assert.deepEqual(spoken, ["Сравнение: 2 < 3 и 4 > 3."]);
+});
+
 test("cloud joins a tiny acknowledgement to the reply and bounds the first audio and following batches", async () => {
   const rendered: string[] = [];
   const output = new SpeechOutput(
@@ -179,3 +217,92 @@ test("model/API batching coalesces a ready backlog without delaying the first ph
   assert.deepEqual(rendered, ["Первая фраза.", "Вторая фраза. Третья фраза."]);
   assert.deepEqual(played, rendered);
 });
+
+test("bounds a fast text burst over slow playback and resumes exactly once from the completed answer", async () => {
+  const spoken: string[] = [];
+  let release!: () => void;
+  const slowSpeaker = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const output = new SpeechOutput(
+    async (text) => text,
+    async (text) => {
+      spoken.push(text);
+      if (spoken.length === 1) await slowSpeaker;
+    },
+    undefined,
+    { maxQueuedCharacters: 360 },
+  );
+  const start = "Первое предложение звучит до окончания генерации. ";
+  const rest = Array.from(
+    { length: 60 },
+    (_, i) => `Длинная фраза номер ${i + 1} для проверки очереди.`,
+  ).join(" ");
+  output.push(start);
+  await tick();
+  assert.deepEqual(spoken, [start.trim()]);
+  output.push(rest);
+  assert.ok(output.queuedCharacters <= 360);
+  output.finish(start + rest);
+  assert.ok(output.queuedCharacters <= 360);
+  release();
+  await output.done;
+  assert.equal(spoken.join(" "), start + rest);
+  assert.equal(output.queuedCharacters, 0);
+});
+
+test("cancellation drops a deferred answer and releases queued text during a slow synthesis", async () => {
+  const spoken: string[] = [];
+  let release!: () => void;
+  const synthesis = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const output = new SpeechOutput(
+    async (text) => {
+      await synthesis;
+      return text;
+    },
+    async (text) => {
+      spoken.push(text);
+    },
+    undefined,
+    { maxQueuedCharacters: 360 },
+  );
+  const text = "Проверяем отмену произнесения. ".repeat(90);
+  output.push(text);
+  output.finish(text);
+  await tick();
+  output.cancel();
+  assert.equal(output.queuedCharacters, 0);
+  release();
+  await assert.rejects(output.done, { name: "AbortError" });
+  assert.deepEqual(spoken, []);
+});
+
+test(
+  "cancellation settles the turn even when old synthesis cannot be stopped immediately",
+  { timeout: 500 },
+  async () => {
+    let release!: () => void;
+    let played = false;
+    const late = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const output = new SpeechOutput(
+      async (text) => {
+        await late;
+        return text;
+      },
+      async () => {
+        played = true;
+      },
+    );
+    output.push("Эта реплика была отменена. ");
+    await tick();
+    output.cancel();
+    await assert.rejects(output.done, { name: "AbortError" });
+    release();
+    await tick();
+    assert.equal(played, false);
+  },
+);

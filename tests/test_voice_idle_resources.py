@@ -143,14 +143,16 @@ def test_saved_policy_is_reread_and_only_actual_unloads_are_audited(tmp_path):
     voice = Voice(tmp_path, clock=lambda: 1000)
     voice.models["small"] = object()
     voice.last_used["stt"] = 900
+    def healthy_memory():
+        return SimpleNamespace(available=8 * 2**30, total=16 * 2**30)
     async def run():
         store.save_settings(Settings(voice_idle_timeout="never"))
-        assert await voice_resources.release_idle(store, voice) == []
+        assert await voice_resources.release_idle(store, voice, memory=healthy_memory) == []
         store.save_settings(Settings(profile="quality"))
-        assert await voice_resources.release_idle(store, voice) == []
+        assert await voice_resources.release_idle(store, voice, memory=healthy_memory) == []
         store.save_settings(Settings(profile="eco"))
-        assert await voice_resources.release_idle(store, voice) == ["Whisper small"]
-        assert await voice_resources.release_idle(store, voice) == []
+        assert await voice_resources.release_idle(store, voice, memory=healthy_memory) == ["Whisper small"]
+        assert await voice_resources.release_idle(store, voice, memory=healthy_memory) == []
         actions = store.list("actions")
         assert [(item["kind"], item["target"], item["status"]) for item in actions] == [("voice.idle_unload", "Whisper small", "unloaded")]
     asyncio.run(run())
@@ -198,3 +200,32 @@ def test_preference_survives_restart_and_old_backups_default_to_profile(tmp_path
     del old["settings"]["voice_idle_timeout"]
     backups.restore(backups.preview(json.dumps(old))["ticket"], connections=True)
     assert target.settings().voice_idle_timeout == "profile"
+
+
+@pytest.mark.parametrize("profile,available,reused,expected", [
+    ("eco", 8, True, 60),
+    ("balanced", 8, False, 180),
+    ("balanced", 8, True, 300),
+    ("quality", 8, True, 900),
+    ("quality", 2, True, 90),
+    ("quality", 1, True, 30),
+])
+def test_adaptive_timeout_uses_pressure_and_recent_demand(profile, available, reused, expected):
+    sample = SimpleNamespace(available=available * 2**30, total=16 * 2**30)
+    assert voice_resources.adaptive_timeout(Settings(profile=profile), sample, reused=reused) == expected
+
+
+def test_pressure_releases_only_idle_automatic_models(tmp_path):
+    voice = Voice(tmp_path, clock=lambda: 1000)
+    voice.models["small"] = object()
+    voice.tts_model, voice.tts_version = object(), "v5_ru"
+    voice.last_used.update(stt=960, silero=980)
+    store = Store(tmp_path)
+    sample = SimpleNamespace(available=2**30, total=16 * 2**30)
+    async def run():
+        store.save_settings(Settings(voice_idle_timeout="never"))
+        assert await voice_resources.release_idle(store, voice, memory=lambda: sample) == []
+        store.save_settings(Settings())
+        assert await voice_resources.release_idle(store, voice, memory=lambda: sample) == ["Whisper small"]
+        assert voice.tts_model is not None
+    asyncio.run(run())

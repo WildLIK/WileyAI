@@ -17,12 +17,15 @@ const {
 } = require("electron");
 const { spawn } = require("node:child_process");
 const { randomBytes } = require("node:crypto");
+const offlineRuntimeOwner = randomBytes(32).toString("hex");
+const syncFs = require("node:fs");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { ConversationLease } = require("./conversation.cjs");
 const { liveContents, sendToWindow } = require("./window-messages.cjs");
 const { installBackups } = require("./backups.cjs");
+const { StorageLocation } = require("./storage-location.cjs");
 const { createNotificationDelivery } = require("./notifications.cjs");
 const { APP_ID } = require("./identity.cjs");
 const { CoreConnection, portFromOutput } = require("./core-connection.cjs");
@@ -44,13 +47,15 @@ const backend = app.isPackaged
 const dev = !app.isPackaged && process.env.WILEYAI_DEV === "1";
 const test = process.env.WILEYAI_TEST === "1";
 const startup = startupPreferences(app, { test });
-if (test && process.env.WILEYAI_DATA_DIR)
-  app.setPath("userData", path.join(process.env.WILEYAI_DATA_DIR, "electron"));
-const dataRoot =
-  process.env.WILEYAI_DATA_DIR ||
-  (app.isPackaged
-    ? path.join(app.getPath("userData"), "data")
-    : path.join(root, "data"));
+if (test && (process.env.WILEYAI_TEST_PROFILE_DIR || process.env.WILEYAI_DATA_DIR))
+  app.setPath("userData", process.env.WILEYAI_TEST_PROFILE_DIR || path.join(process.env.WILEYAI_DATA_DIR, "electron"));
+const storage = new StorageLocation({
+  profile: app.getPath("userData"),
+  install: path.dirname(app.getPath("exe")),
+  override: (test && process.env.WILEYAI_DATA_DIR) || (!app.isPackaged && (process.env.WILEYAI_DATA_DIR || path.join(root, "data"))),
+});
+const dataRoot = storage.root;
+let moveStorage = false;
 const python = app.isPackaged
   ? path.join(process.resourcesPath, "runtime", "python", "python.exe")
   : process.env.WILEYAI_PYTHON ||
@@ -58,27 +63,35 @@ const python = app.isPackaged
 // The bundled runtime ignores PYTHON* variables and the user site directory;
 // -E also drops PYTHONIOENCODING/PYTHONUNBUFFERED, hence -X utf8 -u.
 const pythonFlags = app.isPackaged ? ["-E", "-s", "-X", "utf8", "-u"] : [];
-const serviceEnv = {
+const serviceEnvBase = {
   ...Object.fromEntries(
     Object.entries(process.env).filter(
       ([key]) => !app.isPackaged || !/^PYTHON/i.test(key),
     ),
   ),
   WILEYAI_DATA_DIR: dataRoot,
-  ...(app.isPackaged
-    ? {
-        PYTHONNOUSERSITE: "1",
-        WILEYAI_PACKAGED: "1",
-        WILEYAI_UV: path.join(
-          process.resourcesPath,
-          "runtime",
-          "tools",
-          "uv.exe",
-        ),
-        WILEYAI_OPENVOICE_CACHE: path.join(dataRoot, "runtimes", "openvoice"),
-      }
-    : {}),
 };
+// Rebuilt on every spawn so category relocations take effect after restart
+// without re-creating the module state.
+function serviceEnvironment() {
+  return {
+    ...serviceEnvBase,
+    ...storage.workerEnvironment(),
+    ...(app.isPackaged
+      ? {
+          PYTHONNOUSERSITE: "1",
+          WILEYAI_PACKAGED: "1",
+          WILEYAI_UV: path.join(
+            process.resourcesPath,
+            "runtime",
+            "tools",
+            "uv.exe",
+          ),
+          WILEYAI_OPENVOICE_CACHE: path.join(dataRoot, "runtimes", "openvoice"),
+        }
+      : {}),
+  };
+}
 // Attachment types that run code or macros when opened.
 const RISKY_EXTENSIONS = new Set(
   (
@@ -96,25 +109,42 @@ let pendingInstaller;
 let faultWrites = Promise.resolve();
 
 function recordProcessFault(component, reason, code) {
-  if (!["crashed", "oom", "launch-failed", "abnormal-exit"].includes(reason)) return;
-  faultWrites = faultWrites.then(async () => {
-    const file = path.join(dataRoot, "process-faults.json");
-    const load = (name, fallback) => fs.readFile(path.join(dataRoot, name), "utf8")
-      .then(JSON.parse).catch(() => fallback);
-    const saved = await load("process-faults.json", []);
-    const settings = await load("updates.json", {});
-    const days = [1, 7, 30].includes(settings.retention_days) ? settings.retention_days : 7;
-    const now = Math.floor(Date.now() / 1000);
-    const recent = Array.isArray(saved) ? saved.filter((item) => item?.at >= now - days * 86400).slice(-99) : [];
-    recent.push({ at: now, component, reason, code: Number.isInteger(code) ? code : null });
-    await fs.mkdir(dataRoot, { recursive: true });
-    const temporary = file + ".part";
-    await fs.writeFile(temporary, JSON.stringify(recent));
-    await fs.rename(temporary, file);
-  }).catch(() => {});
+  if (!["crashed", "oom", "launch-failed", "abnormal-exit"].includes(reason))
+    return;
+  faultWrites = faultWrites
+    .then(async () => {
+      const file = path.join(dataRoot, "process-faults.json");
+      const load = (name, fallback) =>
+        fs
+          .readFile(path.join(dataRoot, name), "utf8")
+          .then(JSON.parse)
+          .catch(() => fallback);
+      const saved = await load("process-faults.json", []);
+      const settings = await load("updates.json", {});
+      const days = [1, 7, 30].includes(settings.retention_days)
+        ? settings.retention_days
+        : 7;
+      const now = Math.floor(Date.now() / 1000);
+      const recent = Array.isArray(saved)
+        ? saved.filter((item) => item?.at >= now - days * 86400).slice(-99)
+        : [];
+      recent.push({
+        at: now,
+        component,
+        reason,
+        code: Number.isInteger(code) ? code : null,
+      });
+      await fs.mkdir(dataRoot, { recursive: true });
+      const temporary = file + ".part";
+      await fs.writeFile(temporary, JSON.stringify(recent));
+      await fs.rename(temporary, file);
+    })
+    .catch(() => {});
 }
 let connection;
-const coreConnection = new CoreConnection();
+let coreConnection = new CoreConnection();
+let restartingCore;
+let retiringCore;
 let tray;
 let quitting = false;
 let ollamaProcess;
@@ -190,26 +220,116 @@ const deliverNotifications = createNotificationDelivery({
 
 // Startup and the settings button share one attempt; a live child is reused.
 let ollamaStarting;
-function startManagedOllama() {
-  if (test || quitting) return Promise.resolve();
-  ollamaStarting ||= launchOllama().finally(() => {
+function startManagedOllama(allowExternal = true) {
+  if (quitting) return Promise.reject(new Error("WileyAI завершает работу"));
+  ollamaStarting ||= launchOllama(allowExternal).finally(() => {
     ollamaStarting = undefined;
   });
   return ollamaStarting;
 }
-async function launchOllama() {
+async function ollamaResponds() {
+  try {
+    const response = await fetch("http://127.0.0.1:11434/api/version", {
+      signal: AbortSignal.timeout(1200),
+    });
+    return response.ok && typeof (await response.json()).version === "string";
+  } catch {
+    return false;
+  }
+}
+function readEnginePreference() {
+  // The core mirrors prefer_system_ollama into a marker file, so the engine
+  // choice works even before the core has started.
+  try {
+    return (
+      JSON.parse(
+        syncFs.readFileSync(
+          path.join(dataRoot, "preferences", "ollama.json"),
+          "utf8",
+        ),
+      ).prefer_system === true
+    );
+  } catch {
+    return false;
+  }
+}
+async function findSystemOllama() {
+  const paths = [
+    path.join(process.env.LOCALAPPDATA || root, "Programs", "Ollama"),
+    ...(process.env.PATH || "").split(path.delimiter),
+  ].filter((dir) => path.isAbsolute(dir));
+  for (const directory of paths) {
+    const candidate = path.join(directory, "ollama.exe");
+    try {
+      await fs.access(candidate);
+      return candidate;
+    } catch {}
+  }
+  return "";
+}
+async function startOllamaChild(executable, managed) {
+  if (quitting) return;
+  const child =
+    ollamaProcess ||
+    spawnService(executable, ["serve"], {
+      cwd: backend,
+      windowsHide: true,
+      env: {
+        ...serviceEnvironment(),
+        OLLAMA_HOST: "127.0.0.1:11434",
+        ...(managed || test
+          ? { OLLAMA_MODELS: path.join(storage.categoryRoot("models"), "ollama") }
+          : {}),
+        ...(managed ? storage.workerEnvironment() : {}),
+        OLLAMA_NO_CLOUD: "1",
+        WILEYAI_OFFLINE_OWNER: offlineRuntimeOwner,
+        OLLAMA_MAX_LOADED_MODELS: "1",
+        OLLAMA_NUM_PARALLEL: "1",
+      },
+      stdio: "ignore",
+    });
+  if (!ollamaProcess) {
+    ollamaProcess = child;
+    const forget = () => {
+      if (ollamaProcess === child) ollamaProcess = undefined;
+    };
+    child.once("error", forget);
+    child.once("exit", forget);
+  }
+  const deadline = Date.now() + 20000;
+  while (!quitting && Date.now() < deadline) {
+    if (await ollamaResponds()) return;
+    if (ollamaProcess !== child)
+      throw new Error(
+        "Ollama завершился до запуска. Проверьте порт 11434 и повторите.",
+      );
+    await new Promise((done) => setTimeout(done, 350));
+  }
+  throw new Error("Ollama не ответил на порту 11434 за 20 секунд");
+}
+async function launchOllama(allowExternal) {
+  if (await ollamaResponds()) return;
+  const preferSystem = readEnginePreference();
+  if (preferSystem) {
+    // An explicit user choice overrides the startup-only restriction: the
+    // system engine is launched even at boot, while the bundled runtime stays
+    // untouched and is used again when the preference is turned off. A system
+    // engine keeps its own model store, so OLLAMA_MODELS is not redirected.
+    const system = await findSystemOllama();
+    if (system) return startOllamaChild(system, false);
+  }
   let executable = path.join(root, "local", "ollama", "ollama.exe");
+  const components = storage.categoryRoot("components");
   try {
     const marker = JSON.parse(
       await fs.readFile(
-        path.join(dataRoot, "components", "ollama", "ready.json"),
+        path.join(components, "ollama", "ready.json"),
         "utf8",
       ),
     );
     if (/^[a-f0-9]{16}$/.test(marker.directory))
       executable = path.join(
-        dataRoot,
-        "components",
+        components,
         "ollama",
         marker.directory,
         "ollama.exe",
@@ -217,64 +337,16 @@ async function launchOllama() {
   } catch {
     /* Source checkout may have the legacy portable engine. */
   }
+  let managed = true;
   try {
     await fs.access(executable);
   } catch {
-    return;
+    if (!allowExternal) return;
+    managed = false;
+    executable = await findSystemOllama();
+    if (!executable) throw new Error("Не найден исполняемый файл Ollama");
   }
-  try {
-    const response = await fetch("http://127.0.0.1:11434/api/version", {
-      signal: AbortSignal.timeout(1500),
-    });
-    if (response.ok) return; // An existing server belongs to the user, not this app.
-  } catch {
-    /* Start the optional portable engine when no server is listening. */
-  }
-  if (quitting) return;
-  if (ollamaProcess) {
-    // Our engine is still running but slow to answer; do not start a second one.
-    if (ollamaProcess.exitCode === null && ollamaProcess.signalCode === null)
-      return;
-    ollamaProcess = undefined;
-  }
-  const child = spawnService(executable, ["serve"], {
-    cwd: backend,
-    windowsHide: true,
-    env: {
-      ...serviceEnv,
-      OLLAMA_HOST: "127.0.0.1:11434",
-      OLLAMA_MODELS: path.join(dataRoot, "models", "ollama"),
-      OLLAMA_NO_CLOUD: "1",
-      OLLAMA_MAX_LOADED_MODELS: "1",
-      OLLAMA_NUM_PARALLEL: "1",
-    },
-    stdio: "ignore",
-  });
-  ollamaProcess = child;
-  const forget = () => {
-    if (ollamaProcess === child) ollamaProcess = undefined;
-  };
-  child.on("error", (error) => {
-    forget();
-    process.stderr.write("Ollama: " + error.message + "\n");
-  });
-  child.on("exit", forget);
-  for (let attempt = 0; attempt < 30; attempt++) {
-    if (ollamaProcess !== child) return;
-    try {
-      if (
-        (
-          await fetch("http://127.0.0.1:11434/api/version", {
-            signal: AbortSignal.timeout(1000),
-          })
-        ).ok
-      )
-        return;
-    } catch {
-      /* Wait for startup. */
-    }
-    await new Promise((done) => setTimeout(done, 150));
-  }
+  return startOllamaChild(executable, managed);
 }
 
 protocol.registerSchemesAsPrivileged([
@@ -313,18 +385,23 @@ function trusted(event) {
 
 async function startCore() {
   const token = randomBytes(32).toString("hex");
-  const child = spawnService(python, [...pythonFlags, "-m", "core", "--parent-stdin"], {
-    cwd: backend,
-    windowsHide: true,
-    env: {
-      ...serviceEnv,
-      WILEYAI_TOKEN: token,
-      WILEYAI_DESKTOP_PID: String(process.pid),
-      PYTHONIOENCODING: "utf-8",
-      PYTHONUNBUFFERED: "1",
+  const child = spawnService(
+    python,
+    [...pythonFlags, "-m", "core", "--parent-stdin"],
+    {
+      cwd: backend,
+      windowsHide: true,
+      env: {
+        ...serviceEnvironment(),
+        WILEYAI_TOKEN: token,
+        WILEYAI_DESKTOP_PID: String(process.pid),
+        WILEYAI_OFFLINE_OWNER: offlineRuntimeOwner,
+        PYTHONIOENCODING: "utf-8",
+        PYTHONUNBUFFERED: "1",
+      },
+      stdio: ["pipe", "pipe", "pipe"],
     },
-    stdio: ["pipe", "pipe", "pipe"],
-  });
+  );
   core = child;
   child.stderr.on("data", (data) => process.stderr.write(data));
   return new Promise((resolve, reject) => {
@@ -342,7 +419,7 @@ async function startCore() {
     });
     child.on("exit", (code) => {
       clearTimeout(timer);
-      if (!quitting) {
+      if (!quitting && retiringCore !== child) {
         recordProcessFault("core", "abnormal-exit", code);
         const error = new Error(
           `Ядро завершилось с кодом ${code}. Перезапустите WileyAI.`,
@@ -387,6 +464,60 @@ async function startCore() {
       reject(new Error("Ядро не отвечает после запуска"));
     });
   });
+}
+
+async function requireIdleBackend() {
+  if (quitting || backups?.restoring || conversation.lease)
+    throw new Error("Завершите разговор или восстановление перед установкой");
+  const info = await coreConnection.wait();
+  const response = await fetch(info.url + "/setup/restart-check", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + info.token },
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!response.ok)
+    throw new Error(
+      "Дождитесь завершения активных операций и повторите установку",
+    );
+}
+
+async function restartSetupBackend() {
+  const old = core;
+  await requireIdleBackend();
+  if (!old?.pid || old.exitCode !== null || old.stdin.destroyed)
+    throw new Error("Ядро недоступно");
+  retiringCore = old;
+  try {
+    await new Promise((resolve, reject) => {
+      function finish() {
+        clearTimeout(timer);
+        old.removeListener("exit", finish);
+        resolve();
+      }
+      const timer = setTimeout(() => {
+        old.removeListener("exit", finish);
+        reject(
+          new Error(
+            "Ядро не завершилось вовремя. Откройте WileyAI заново, чтобы продолжить установку.",
+          ),
+        );
+      }, 12000);
+      old.once("exit", finish);
+      old.stdin.end();
+    });
+    if (quitting) throw new Error("WileyAI завершает работу");
+    connection = undefined;
+    coreConnection = new CoreConnection();
+    const ready = await startCore();
+    for (const window of windows.values())
+      sendToWindow(window, "core-ready", ready);
+    return ready;
+  } catch (error) {
+    coreConnection.fail(error);
+    throw error;
+  } finally {
+    retiringCore = undefined;
+  }
 }
 
 // Quitting mid-restore would leave the profile half replaced.
@@ -443,6 +574,11 @@ function showWindow(view = "chat") {
   }
   const avatar = view === "avatar";
   const tool = view === "avatar-test";
+  const workArea = screen.getDisplayNearestPoint(
+    screen.getCursorScreenPoint(),
+  ).workArea;
+  const width = Math.min(1220, workArea.width);
+  const height = Math.min(820, workArea.height);
   const window = new BrowserWindow({
     title: avatar
       ? "WileyAI · Аватар"
@@ -451,11 +587,17 @@ function showWindow(view = "chat") {
         : view === "settings"
           ? "WileyAI · Настройки"
           : "WileyAI",
-    width: avatar ? 480 : tool ? 340 : 1220,
-    height: avatar ? 740 : tool ? 540 : 820,
+    width: avatar ? 480 : tool ? 340 : width,
+    height: avatar ? 740 : tool ? 540 : height,
+    ...(!avatar && !tool
+      ? {
+          x: Math.round(workArea.x + (workArea.width - width) / 2),
+          y: Math.round(workArea.y + (workArea.height - height) / 2),
+        }
+      : {}),
     ...(avatar ? avatarLayout.initial() : {}),
-    minWidth: avatar || tool ? 300 : 900,
-    minHeight: avatar || tool ? 420 : 650,
+    minWidth: avatar || tool ? 300 : Math.min(460, workArea.width),
+    minHeight: avatar || tool ? 420 : Math.min(280, workArea.height),
     resizable: true,
     backgroundColor: avatar ? "#00000000" : "#101218",
     transparent: avatar,
@@ -475,6 +617,41 @@ function showWindow(view = "chat") {
     },
   });
   windows.set(view, window);
+  if (!avatar && !tool) {
+    const fit = () => {
+      if (window.isDestroyed() || window.isMaximized() || window.isFullScreen())
+        return;
+      const current = window.getBounds();
+      const area = screen.getDisplayMatching(current).workArea;
+      const width = Math.min(current.width, area.width);
+      const height = Math.min(current.height, area.height);
+      const x = Math.min(
+        Math.max(current.x, area.x),
+        area.x + area.width - width,
+      );
+      const y = Math.min(
+        Math.max(current.y, area.y),
+        area.y + area.height - height,
+      );
+      window.setMinimumSize(
+        Math.min(460, area.width),
+        Math.min(280, area.height),
+      );
+      if (
+        x !== current.x ||
+        y !== current.y ||
+        width !== current.width ||
+        height !== current.height
+      )
+        window.setBounds({ x, y, width, height });
+    };
+    screen.on("display-metrics-changed", fit);
+    window.on("moved", fit);
+    window.once("ready-to-show", fit);
+    window.once("closed", () =>
+      screen.removeListener("display-metrics-changed", fit),
+    );
+  }
   if (avatar) {
     // The transparent avatar has no visible zoom state to undo; keep it at 100%.
     window.webContents.setVisualZoomLevelLimits(1, 1).catch(() => {});
@@ -555,6 +732,8 @@ function windowActivity(window) {
   };
 }
 app.whenReady().then(async () => {
+  if (primary && app.isPackaged && !test && !storage.state.root)
+    await storage.save({ root: dataRoot });
   if (!primary) return;
   // Before any window or notification, so Windows groups them under this app.
   if (!test) app.setAppUserModelId(app.isPackaged ? APP_ID : "WileyAI");
@@ -632,6 +811,104 @@ app.whenReady().then(async () => {
     trusted(event);
     return coreConnection.wait();
   });
+  ipcMain.handle("storage-info", (event) => {
+    trusted(event);
+    return storage.info();
+  });
+  ipcMain.handle("storage-open", async (event, subfolder = "") => {
+    trusted(event);
+    // models and components may live on their own drives via category overrides.
+    const segment = path.resolve(dataRoot, subfolder)
+      .slice(path.resolve(dataRoot).length + 1)
+      .split(path.sep)[0];
+    const roots = {
+      models: storage.categoryRoot("models"),
+      components: storage.categoryRoot("components"),
+      downloads: dataRoot,
+      "updates-cache": dataRoot,
+    };
+    const base = roots[segment];
+    if (!base) throw new Error("Недопустимый каталог");
+    const candidate = path.resolve(base, subfolder);
+    const relative = path.relative(base, candidate);
+    if (relative && !["models", "components", "downloads", "updates-cache"].includes(relative.split(path.sep)[0]))
+      throw new Error("Недопустимый каталог");
+    const folder = await fs.realpath(candidate).catch(() => base);
+    const resolved = path.relative(await fs.realpath(base), folder);
+    if (resolved && !["models", "components", "downloads", "updates-cache"].includes(resolved.split(path.sep)[0]))
+      throw new Error("Каталог перенаправлен за пределы хранилища");
+    const failure = await shell.openPath(folder);
+    if (failure) throw new Error("Не удалось открыть папку хранилища");
+  });
+  ipcMain.handle("storage-clear-cache", async (event) => {
+    trusted(event);
+    await requireIdleBackend();
+    await storage.clearPackageCache();
+    return storage.info();
+  });
+  ipcMain.handle("storage-move", async (event, resume = false) => {
+    trusted(event);
+    const owner = BrowserWindow.fromWebContents(event.sender);
+    if (!resume) {
+      const selected = await dialog.showOpenDialog(owner, {
+        title: "Пустой каталог для данных WileyAI",
+        properties: ["openDirectory", "createDirectory", "dontAddToRecent"],
+      });
+      if (selected.canceled) return false;
+      const answer = await dialog.showMessageBox(owner, {
+        type: "question", title: "Перенести хранилище",
+        message: "WileyAI перезапустится после проверки новой копии. Исходные файлы останутся.",
+        buttons: ["Перенести", "Отмена"], defaultId: 0, cancelId: 1,
+      });
+      if (answer.response !== 0) return false;
+      await requireIdleBackend();
+      await storage.schedule(selected.filePaths[0]);
+    } else await requireIdleBackend();
+    if (!storage.state.pending) return false;
+    moveStorage = true;
+    setImmediate(() => app.quit());
+    return true;
+  });
+  ipcMain.handle("storage-category-move", async (event, name) => {
+    trusted(event);
+    if (!["models", "components", "cache"].includes(name))
+      throw new Error("Неизвестная категория");
+    const owner = BrowserWindow.fromWebContents(event.sender);
+    const titles = {
+      models: "моделей WileyAI",
+      components: "компонентов WileyAI",
+      cache: "кеша и загрузок WileyAI",
+    };
+    const selected = await dialog.showOpenDialog(owner, {
+      title: "Новый пустой каталог для " + titles[name],
+      properties: ["openDirectory", "createDirectory", "dontAddToRecent"],
+    });
+    if (selected.canceled) return false;
+    const answer = await dialog.showMessageBox(owner, {
+      type: "question",
+      title: "Перенести данные",
+      message:
+        "Файлы будут скопированы с проверкой контрольных сумм, затем исходная копия будет удалена. WileyAI перезапустится.",
+      buttons: ["Перенести", "Отмена"],
+      defaultId: 0,
+      cancelId: 1,
+    });
+    if (answer.response !== 0) return false;
+    await requireIdleBackend();
+    const sender = event.sender;
+    const reportMove = (active) => {
+      if (!sender.isDestroyed()) sender.send("storage-move-state", active);
+    };
+    reportMove(true);
+    try {
+      await storage.setCategory(name, selected.filePaths[0]);
+    } finally {
+      reportMove(false);
+    }
+    app.relaunch();
+    app.quit();
+    return true;
+  });
   ipcMain.handle("window-activity", (event) => {
     trusted(event);
     return windowActivity(BrowserWindow.fromWebContents(event.sender));
@@ -657,6 +934,21 @@ app.whenReady().then(async () => {
     trusted(event);
     await startManagedOllama();
   });
+  ipcMain.handle("restart-setup-backend", (event) => {
+    trusted(event);
+    restartingCore ||= restartSetupBackend().finally(() => {
+      restartingCore = undefined;
+    });
+    return restartingCore;
+  });
+  ipcMain.handle("sound-settings", (event) => {
+    trusted(event);
+    return shell.openExternal("ms-settings:sound");
+  });
+  ipcMain.handle("microphone-settings", async (event) => {
+    trusted(event);
+    await shell.openExternal("ms-settings:privacy-microphone");
+  });
   ipcMain.handle("open-update", async (event) => {
     trusted(event);
     // Only a fixed repository page can be opened, never a renderer-supplied URL.
@@ -664,7 +956,12 @@ app.whenReady().then(async () => {
   });
   ipcMain.handle("install-update", async (event) => {
     trusted(event);
-    if (!app.isPackaged || process.platform !== "win32" || quitting || pendingInstaller)
+    if (
+      !app.isPackaged ||
+      process.platform !== "win32" ||
+      quitting ||
+      pendingInstaller
+    )
       throw new Error("Установка доступна из установленной WileyAI.");
     const active = await coreConnection.wait();
     const response = await fetch(active.url + "/updates/verify-installer", {
@@ -673,14 +970,23 @@ app.whenReady().then(async () => {
       redirect: "error",
       signal: AbortSignal.timeout(120000),
     });
-    if (!response.ok) throw new Error("Повторно скачайте проверенное обновление.");
+    if (!response.ok)
+      throw new Error("Повторно скачайте проверенное обновление.");
     const { sha256 } = await response.json();
-    if (!/^[0-9a-f]{64}$/.test(sha256)) throw new Error("Некорректная контрольная сумма.");
-    const result = await dialog.showMessageBox(BrowserWindow.fromWebContents(event.sender), {
-      type: "question", buttons: ["Отмена", "Закрыть и обновить"], cancelId: 0, defaultId: 0,
-      message: "Закрыть WileyAI и запустить проверенный установщик?",
-      detail: "Повторный запуск можно выбрать на последней странице установщика.",
-    });
+    if (!/^[0-9a-f]{64}$/.test(sha256))
+      throw new Error("Некорректная контрольная сумма.");
+    const result = await dialog.showMessageBox(
+      BrowserWindow.fromWebContents(event.sender),
+      {
+        type: "question",
+        buttons: ["Отмена", "Закрыть и обновить"],
+        cancelId: 0,
+        defaultId: 0,
+        message: "Закрыть WileyAI и запустить проверенный установщик?",
+        detail:
+          "Повторный запуск можно выбрать на последней странице установщика.",
+      },
+    );
     if (result.response === 1 && !quitting && !pendingInstaller) {
       pendingInstaller = sha256;
       app.quit();
@@ -691,19 +997,29 @@ app.whenReady().then(async () => {
     if (typeof description !== "string" || description.length > 4000)
       throw new Error("Сократите описание до 4000 символов.");
     const active = await coreConnection.wait();
-    const result = await dialog.showSaveDialog(BrowserWindow.fromWebContents(event.sender), {
-      defaultPath: "WileyAI-feedback.zip", filters: [{ name: "Архив ZIP", extensions: ["zip"] }],
-    });
+    const result = await dialog.showSaveDialog(
+      BrowserWindow.fromWebContents(event.sender),
+      {
+        defaultPath: "WileyAI-feedback.zip",
+        filters: [{ name: "Архив ZIP", extensions: ["zip"] }],
+      },
+    );
     if (result.canceled || !result.filePath) return false;
     const response = await fetch(active.url + "/feedback/zip", {
       method: "POST",
-      headers: { Authorization: "Bearer " + active.token, "Content-Type": "application/json" },
+      headers: {
+        Authorization: "Bearer " + active.token,
+        "Content-Type": "application/json",
+      },
       body: JSON.stringify({ description }),
       redirect: "error",
       signal: AbortSignal.timeout(10000),
     });
     if (!response.ok) throw new Error("Не удалось подготовить отчёт.");
-    await fs.writeFile(result.filePath, Buffer.from(await response.arrayBuffer()));
+    await fs.writeFile(
+      result.filePath,
+      Buffer.from(await response.arrayBuffer()),
+    );
     return true;
   });
   async function googleLogin(event, endpoint) {
@@ -1051,9 +1367,10 @@ app.whenReady().then(async () => {
       tray.on("double-click", () => showWindow("chat"));
     }
     // Windows do not need the optional engine; the core reaches it per request.
-    void startManagedOllama().catch((error) =>
-      process.stderr.write("Ollama: " + error.message + "\n"),
-    );
+    if (!test)
+      void startManagedOllama(false).catch((error) =>
+        process.stderr.write("Ollama: " + error.message + "\n"),
+      );
     if (!test) {
       notificationTimer = setInterval(deliverNotifications, 2500);
       let updatePolling = false;
@@ -1074,12 +1391,17 @@ app.whenReady().then(async () => {
                 body:
                   "Доступна версия " +
                   item.version +
-                  (item.signed ? ". Откройте WileyAI для установки." : ". Откройте выпуск на GitHub."),
+                  (item.signed
+                    ? ". Откройте WileyAI для установки."
+                    : ". Откройте выпуск на GitHub."),
                 icon: path.join(__dirname, "icon.png"),
               },
               () => {
                 if (item.signed) showWindow("chat");
-                else void shell.openExternal("https://github.com/WildLIK/WileyAI/releases");
+                else
+                  void shell.openExternal(
+                    "https://github.com/WildLIK/WileyAI/releases",
+                  );
               },
             );
         } catch {
@@ -1126,9 +1448,15 @@ app.on("window-all-closed", () => {
   if (test) app.quit();
 });
 app.on("render-process-gone", (_event, _contents, details) =>
-  recordProcessFault("renderer", details.reason, details.exitCode));
+  recordProcessFault("renderer", details.reason, details.exitCode),
+);
 app.on("child-process-gone", (_event, details) =>
-  recordProcessFault(details.type === "GPU" ? "gpu" : "electron-child", details.reason, details.exitCode));
+  recordProcessFault(
+    details.type === "GPU" ? "gpu" : "electron-child",
+    details.reason,
+    details.exitCode,
+  ),
+);
 app.on("before-quit", (event) => {
   if (quitting) return;
   event.preventDefault();
@@ -1168,11 +1496,18 @@ app.on("before-quit", (event) => {
           windowsHide: true,
           stdio: "ignore",
         });
-      if (ollamaProcess?.pid && ollamaProcess.exitCode === null)
-        spawn("taskkill.exe", ["/PID", String(ollamaProcess.pid), "/T", "/F"], {
+      if (ollamaProcess?.pid && ollamaProcess.exitCode === null) {
+        const stopper = spawn("taskkill.exe", ["/PID", String(ollamaProcess.pid), "/T", "/F"], {
           windowsHide: true,
           stdio: "ignore",
         });
+        if (moveStorage) await new Promise((resolve) => {
+          const timeout = setTimeout(resolve, 5000);
+          const finish = () => { clearTimeout(timeout); resolve(); };
+          stopper.once("close", finish);
+          stopper.once("error", finish);
+        });
+      }
     } else {
       core?.kill();
       ollamaProcess?.kill();
@@ -1180,21 +1515,60 @@ app.on("before-quit", (event) => {
     if (pendingInstaller) {
       // Wait for the old application and its backend before invoking NSIS. Rehash after
       // the confirmation dialog so a changed or interrupted download is never launched.
-      const builtinPowerShell = path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+      const builtinPowerShell = path.join(
+        process.env.SystemRoot,
+        "System32",
+        "WindowsPowerShell",
+        "v1.0",
+        "powershell.exe",
+      );
       // PowerShell 7 can put its incompatible built-in modules first in the environment.
-      const launchEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== "psmodulepath"));
-      const launcher = spawn(builtinPowerShell, [
-        "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-        "$ErrorActionPreference='Stop'; try { foreach ($processId in @($env:WILEY_UPDATE_PARENT,$env:WILEY_UPDATE_CORE)) { if ($processId) { $existing=Get-Process -Id $processId -ErrorAction SilentlyContinue; if ($existing -and !$existing.WaitForExit(30000)) { throw 'Busy' } } }; if ((Get-FileHash -LiteralPath $env:WILEY_UPDATE_FILE -Algorithm SHA256).Hash -ne $env:WILEY_UPDATE_HASH) { throw 'Hash' }; Start-Process -FilePath $env:WILEY_UPDATE_FILE } catch { Add-Type -AssemblyName PresentationFramework; [void][System.Windows.MessageBox]::Show('Не удалось запустить обновление. Откройте WileyAI и повторите проверку.', 'WileyAI') }",
-      ], {
-        env: { ...launchEnv, WILEY_UPDATE_PARENT: String(process.pid),
-          WILEY_UPDATE_CORE: core?.pid && core.exitCode === null ? String(core.pid) : "",
-          WILEY_UPDATE_FILE: path.join(dataRoot, "updates-cache", "WileyAI-Update.exe"),
-          WILEY_UPDATE_HASH: pendingInstaller },
-        detached: true, windowsHide: true, stdio: "ignore",
-      });
+      const launchEnv = Object.fromEntries(
+        Object.entries(process.env).filter(
+          ([key]) => key.toLowerCase() !== "psmodulepath",
+        ),
+      );
+      const launcher = spawn(
+        builtinPowerShell,
+        [
+          "-NoLogo",
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          "$ErrorActionPreference='Stop'; try { foreach ($processId in @($env:WILEY_UPDATE_PARENT,$env:WILEY_UPDATE_CORE)) { if ($processId) { $existing=Get-Process -Id $processId -ErrorAction SilentlyContinue; if ($existing -and !$existing.WaitForExit(30000)) { throw 'Busy' } } }; if ((Get-FileHash -LiteralPath $env:WILEY_UPDATE_FILE -Algorithm SHA256).Hash -ne $env:WILEY_UPDATE_HASH) { throw 'Hash' }; Start-Process -FilePath $env:WILEY_UPDATE_FILE } catch { Add-Type -AssemblyName PresentationFramework; [void][System.Windows.MessageBox]::Show('Не удалось запустить обновление. Откройте WileyAI и повторите проверку.', 'WileyAI') }",
+        ],
+        {
+          env: {
+            ...launchEnv,
+            WILEY_UPDATE_PARENT: String(process.pid),
+            WILEY_UPDATE_CORE:
+              core?.pid && core.exitCode === null ? String(core.pid) : "",
+            WILEY_UPDATE_FILE: path.join(
+              dataRoot,
+              "updates-cache",
+              "WileyAI-Update.exe",
+            ),
+            WILEY_UPDATE_HASH: pendingInstaller,
+          },
+          detached: true,
+          windowsHide: true,
+          stdio: "ignore",
+        },
+      );
       launcher.on("error", () => {});
       launcher.unref();
+    }
+    if (moveStorage) {
+      try {
+        if (core?.pid && core.exitCode === null)
+          throw new Error("Ядро ещё останавливается. Возобновите перенос из раздела «Хранилище».");
+        if (ollamaProcess?.pid && ollamaProcess.exitCode === null)
+          throw new Error("Дождитесь остановки встроенной Ollama и возобновите перенос.");
+        await storage.finishPending();
+      } catch (error) {
+        await storage.save({ ...storage.state, error: error.message }).catch(() => {});
+      }
+      app.relaunch();
     }
     app.quit();
   });

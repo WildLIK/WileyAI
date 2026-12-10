@@ -43,12 +43,15 @@ final class ScreenDispatcher {
             if(!value.status().equals("verified")){if(active.getAsBoolean())result.accept(value.summary());return;}
             List<ScreenContextMatcher.Candidate> matched=kind==ScreenRequest.Kind.FIND?ScreenContextMatcher.match(request,labels(value.data())):List.of();
             if(kind==ScreenRequest.Kind.FIND&&!matched.isEmpty()&&ScreenContextMatcher.ambiguous(matched)){
+                if(!valid(app,value.data(),host,observe)){
+                    if(active.getAsBoolean())result.accept("Экран изменился или разрешение отозвано. Повторите запрос при необходимости.");
+                    return;
+                }
                 ScreenContextMatcher.record(new ScreenContextMatcher.Correction(request,ScreenContextMatcher.query(request),"фонетическое совпадение неоднозначно",names(matched),"","уточнение"));
                 if(active.getAsBoolean())result.accept("На экране есть похожие подписи: "+named(matched.subList(0,2))+". Уточните, какую искать.");
                 return;
             }
             boolean matchedSingle=kind==ScreenRequest.Kind.FIND&&!matched.isEmpty();
-            if(matchedSingle)ScreenContextMatcher.record(new ScreenContextMatcher.Correction(request,ScreenContextMatcher.query(request),"фонетический скелет согласных",names(matched),matched.get(0).label(),"screen_find"));
             BrainProvider.Cancellation token=new BrainProvider.Cancellation();synchronized(ScreenDispatcher.class){pending=token;}
             Runnable poll=new Runnable(){public void run(){if(!live(token))return;if(!valid(app,value.data(),host,observe,false)){cancel();if(active.getAsBoolean())result.accept("Экран изменился или разрешение отозвано. Повторите запрос при необходимости.");return;}MAIN.postDelayed(this,250);}};
             MAIN.postDelayed(poll,250);
@@ -62,6 +65,12 @@ final class ScreenDispatcher {
                     finish(token);
                     if(!active.getAsBoolean())return;
                     if(!valid(app,value.data(),host,observe,false)){result.accept("Экран изменился или разрешение отозвано. Повторите запрос при необходимости.");return;}
+                    if(!found.status().equals("verified")||matches(found.data())==0){result.accept(found.summary());return;}
+                    if(!java.util.Objects.equals(value.data().get("window_id"),found.data().get("window_id"))||
+                        !java.util.Objects.equals(value.data().get("package"),found.data().get("package"))){
+                        result.accept("Экран изменился. Повторите запрос при необходимости.");return;
+                    }
+                    ScreenContextMatcher.record(new ScreenContextMatcher.Correction(request,ScreenContextMatcher.query(request),"фонетический скелет согласных",names(matched),label,"screen_find"));
                     result.accept("Похоже, «"+ScreenContextMatcher.query(request)+"» — это «"+label+"» на экране. "+found.summary());
                 });
                 return;

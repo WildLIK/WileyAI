@@ -8,7 +8,7 @@
 2. Сверьте SHA‑256 файла со строкой для этого имени в `SHA256SUMS.txt` того же выпуска. Это можно сделать в PowerShell встроенной командой `Get-FileHash -Algorithm SHA256`:
 
    ```powershell
-   Get-FileHash -Algorithm SHA256 -LiteralPath '.\WileyAI-Setup-0.14.44-x64.exe'
+   Get-FileHash -Algorithm SHA256 -LiteralPath '.\WileyAI-Setup-0.14.60-x64.exe'
    ```
 
 3. Откройте установщик и следуйте шагам на экране. WileyAI ставится для текущего пользователя. Python, Node.js, Git и среда разработчика не требуются.

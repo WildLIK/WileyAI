@@ -22,7 +22,8 @@ final class PhoneActionEngine {
     PhoneActionEngine(Activity activity, java.util.function.Consumer<String> reply, AppCatalog apps, java.util.function.BooleanSupplier foreground) {
         this.activity = activity; this.reply = reply; this.apps = apps; this.foreground = foreground;
     }
-    void execute(PhoneCommands.Action action) {
+    void execute(PhoneCommands.Action action) { execute(action, ""); }
+    void execute(PhoneCommands.Action action, String request) {
         if(action.kind.equals("media_search") || action.kind.equals("media_play_search")) {
             if(!foreground.getAsBoolean()) { reply.accept("Открытие поиска отменено: вернитесь в WileyAI."); return; }
             MediaNavigation.execute(activity,action,intent->{if(!foreground.getAsBoolean()||activity.isFinishing()||activity.isDestroyed())throw new IllegalStateException();activity.startActivity(intent);},text->{if(foreground.getAsBoolean())reply.accept(text);},videos->{
@@ -32,7 +33,7 @@ final class PhoneActionEngine {
                 }).setNegativeButton("Отмена",(d,w)->reply.accept("Воспроизведение отменено.")).show();
             });
         } else if (action.kind.equals("open")) openPhoneTarget(action.value);
-        else PhoneActionCore.execute(activity, action, "", intent->{if(!foreground.getAsBoolean()||activity.isDestroyed()||activity.isFinishing())throw new IllegalStateException();activity.startActivity(intent);}, ()->!activity.isDestroyed()&&!activity.isFinishing(), (display,spoken)->reply.accept(display));
+        else PhoneActionCore.execute(activity, action, request, intent->{if(!foreground.getAsBoolean()||activity.isDestroyed()||activity.isFinishing())throw new IllegalStateException();activity.startActivity(intent);}, ()->!activity.isDestroyed()&&!activity.isFinishing(), (display,spoken)->reply.accept(display));
     }
     private void openPhoneTarget(String target) {
         apps.resolve(target, matches -> {

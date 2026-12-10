@@ -137,7 +137,7 @@ public final class OwnerEnrollmentActivity extends Activity {
         }
         busy = true;
         refreshUi();
-        HandsFreeService.pauseExternal(() -> new Thread(() -> {
+        if (!HandsFreeService.pauseExternal(this, this, () -> new Thread(() -> {
             short[] captured = null;
             String err = null;
             try {
@@ -145,7 +145,7 @@ public final class OwnerEnrollmentActivity extends Activity {
             } catch (Exception e) {
                 err = e.getMessage() != null ? e.getMessage() : "Ошибка записи микрофона";
             } finally {
-                HandsFreeService.resumeExternal();
+                HandsFreeService.resumeExternal(this);
             }
             short[] finalClip = captured;
             String finalErr = err;
@@ -160,7 +160,9 @@ public final class OwnerEnrollmentActivity extends Activity {
                 }
                 refreshUi();
             });
-        }, "OwnerEnrollCapture").start());
+        }, "OwnerEnrollCapture").start())) {
+            busy = false; message = "Микрофон занят. Повторите после завершения другого сеанса."; refreshUi();
+        }
     }
 
     private void saveEnrollment() {
@@ -202,7 +204,7 @@ public final class OwnerEnrollmentActivity extends Activity {
         busy = true;
         refreshUi();
         profileStatus.setText("Говорите сейчас (2.5 с)…");
-        HandsFreeService.pauseExternal(() -> new Thread(() -> {
+        if (!HandsFreeService.pauseExternal(this, this, () -> new Thread(() -> {
             String resultText;
             try {
                 short[] pcm = capturePcm(RECORD_SAMPLES);
@@ -216,7 +218,7 @@ public final class OwnerEnrollmentActivity extends Activity {
             } catch (Exception | LinkageError e) {
                 resultText = "Не удалось проверить голос. Повторите запись в тихом месте.";
             } finally {
-                HandsFreeService.resumeExternal();
+                HandsFreeService.resumeExternal(this);
             }
             String finalMsg = resultText;
             main.post(() -> {
@@ -225,7 +227,9 @@ public final class OwnerEnrollmentActivity extends Activity {
                 message = finalMsg;
                 refreshUi();
             });
-        }, "OwnerEnrollTest").start());
+        }, "OwnerEnrollTest").start())) {
+            busy = false; message = "Микрофон занят. Повторите после завершения другого сеанса."; refreshUi();
+        }
     }
 
     private void confirmClear() {
@@ -245,26 +249,39 @@ public final class OwnerEnrollmentActivity extends Activity {
             throw new SecurityException("Нет разрешения на микрофон");
         }
         int minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-        AudioRecord rec = new AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION, SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(8192, minBuf * 2));
-        if (rec.getState() != AudioRecord.STATE_INITIALIZED) {
-            rec.release();
-            throw new IllegalStateException("Микрофон недоступен");
-        }
+        VoiceTelemetry.Capture capture = VoiceTelemetry.reserveCapture(VoiceTelemetry.SAMPLE, android.os.SystemClock.elapsedRealtime());
+        if (capture == null) throw new IllegalStateException("Микрофон занят");
+        AudioRecord rec = null;
+        AudioRouteManager.Watch watch = null;
+        java.util.concurrent.atomic.AtomicBoolean interrupted = new java.util.concurrent.atomic.AtomicBoolean();
         short[] out = new short[targetSamples];
         int pos = 0;
         try {
+            if (AudioRouteManager.microphoneUnavailable(this)) throw new IllegalStateException("Микрофон занят");
+            rec = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(8192, minBuf * 2));
+            if (rec.getState() != AudioRecord.STATE_INITIALIZED) throw new IllegalStateException("Микрофон недоступен");
             rec.startRecording();
-            while (pos < targetSamples && !isFinishing()) {
+            capture.started();
+            AudioRecord active = rec;
+            watch = AudioRouteManager.watchCapture(this,capture,active,()->{
+                interrupted.set(true);
+                try { active.stop(); } catch (RuntimeException ignored) {}
+            });
+            while (pos < targetSamples && !isFinishing() && !interrupted.get()) {
                 int n = rec.read(out, pos, Math.min(2048, targetSamples - pos));
                 if (n <= 0) break;
                 pos += n;
             }
         } finally {
-            try { rec.stop(); } catch (IllegalStateException ignored) {}
-            rec.release();
+            if (watch != null) watch.close();
+            if (rec != null) {
+                try { rec.stop(); } catch (IllegalStateException ignored) {}
+                rec.release();
+            }
+            capture.close();
         }
+        if (interrupted.get()) throw new IllegalStateException("Запись прервана из-за звонка или смены микрофона.");
         if (pos < OwnerSpeakerFilter.MIN_SAMPLES) {
             throw new IllegalStateException("Слишком короткая запись");
         }

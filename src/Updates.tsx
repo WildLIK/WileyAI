@@ -45,8 +45,9 @@ function useUpdates() {
   return [state, publish] as const;
 }
 
-export function UpdateNotice({ showUpdates }: { showUpdates: () => void }) {
+export function UpdateNotice({ showUpdates, onChecking }: { showUpdates: () => void; onChecking?: (checking: boolean) => void }) {
   const [state, setState] = useUpdates();
+  useEffect(() => { onChecking?.(!!state?.checking); }, [onChecking, state?.checking]);
   if (!state?.available || state.dismissed === state.available.version)
     return null;
   return (

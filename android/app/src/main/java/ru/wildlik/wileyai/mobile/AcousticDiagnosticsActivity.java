@@ -22,7 +22,7 @@ public final class AcousticDiagnosticsActivity extends Activity {
     private CheckBox suppress;
     private MediaPlayer player;
     private java.nio.file.Path playbackFile;
-    private boolean playbackLease;
+    private VoiceOutput output;
     private int playbackTicket;
     private final Runnable tick = new Runnable() {
         @Override public void run() {
@@ -213,21 +213,21 @@ public final class AcousticDiagnosticsActivity extends Activity {
             }
             if (path == null) { note("Не удалось подготовить аудиофайл для прослушивания"); return; }
             playbackFile = path;
-            playbackLease = true;
-            HandsFreeService.pauseExternal(() -> {
-                if (ticket != playbackTicket) return;
+            output = VoiceOutput.request(this, "ACOUSTIC_PREVIEW", () -> {
+                if (ticket != playbackTicket) { stopPlayer(); return; }
                 try {
                     MediaPlayer media = new MediaPlayer();
+                    media.setAudioAttributes(VoiceOutput.SPEECH);
                     player = media;
                     media.setDataSource(path.toString());
-                    media.setOnCompletionListener(p -> stopPlayer());
-                    media.setOnErrorListener((p, what, extra) -> { stopPlayer(); note("Не удалось воспроизвести файл"); return true; });
+                    media.setOnCompletionListener(p -> { if(player==p)stopPlayer(); });
+                    media.setOnErrorListener((p, what, extra) -> { if(player==p){stopPlayer(); note("Не удалось воспроизвести файл");} return true; });
                     media.setOnPreparedListener(p -> {
                         if (player == p && ticket == playbackTicket) p.start();
                     });
                     media.prepareAsync();
                 } catch (Exception failure) { stopPlayer(); note("Не удалось открыть запись"); }
-            });
+            },reason->{stopPlayer();note("Воспроизведение прервано или аудиовыход занят.");});
         });
     }
     private void stopPlayer() {
@@ -235,7 +235,7 @@ public final class AcousticDiagnosticsActivity extends Activity {
         if (player != null) { player.release(); player = null; }
         diagnostics.closePlayback(playbackFile);
         playbackFile = null;
-        if (playbackLease) { playbackLease = false; HandsFreeService.resumeExternal(); }
+        if (output != null) { output.close(); output=null; }
     }
     private void chooseExport() {
         if (diagnostics.active()) { note("Остановите диагностику перед экспортом"); return; }

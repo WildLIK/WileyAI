@@ -15,7 +15,16 @@ final class MusicResume {
         services.removeIf(item->item.serviceInfo==null||!item.serviceInfo.exported||!item.serviceInfo.enabled);
         if(services.size()!=1){reply.accept("Откройте выбранную музыку и запустите трек: приложение не предоставляет однозначную службу возобновления.");return ()->{};}
         Handler main=new Handler(Looper.getMainLooper());MediaBrowser[] browser=new MediaBrowser[1];boolean[] finished={false};
-        PhoneActionReply finish=(text,spoken)->{if(finished[0])return;finished[0]=true;if(browser[0]!=null)browser[0].disconnect();reply.result(text,spoken);};
+        PhoneActionReply finish=new PhoneActionReply(){
+            private boolean finishOnce(){
+                if(finished[0])return false;
+                finished[0]=true;
+                if(browser[0]!=null)browser[0].disconnect();
+                return true;
+            }
+            @Override public void result(String text,String spoken){if(finishOnce())reply.result(text,spoken);}
+            @Override public void confirmed(String text,String spoken){if(finishOnce())reply.confirmed(text,spoken);}
+        };
         ComponentName service=new ComponentName(pkg,services.get(0).serviceInfo.name);
         browser[0]=new MediaBrowser(context.getApplicationContext(),service,new MediaBrowser.ConnectionCallback(){
             @Override public void onConnected(){if(finished[0])return;if(!active.getAsBoolean()){finish.result(null,null);return;}try{MediaController controller=new MediaController(context,browser[0].getSessionToken());PlayerControl.resume(context,controller,request,finish);}catch(RuntimeException unavailable){finish.accept("Плеер не разрешил возобновление. Откройте музыку и выберите трек.");}}

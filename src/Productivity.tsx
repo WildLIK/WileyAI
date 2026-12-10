@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { request, scopedRequest } from "./api";
+import {
+  getTaskSuggestion,
+  nextSuggestionChange,
+  readTaskInitiative,
+  TASK_SUGGESTION_COOLDOWN,
+  type TaskInitiative,
+} from "./taskInitiative";
 
 type Task = {
   id: string;
@@ -27,6 +34,7 @@ const weekdays = [
 ];
 const dayShort = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"];
 const deviceZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+const taskInitiativeKey = "wileyai-task-initiative";
 function repeatRule(task: Task): RepeatRule | null {
   return task.recurrence ? JSON.parse(task.recurrence) : null;
 }
@@ -92,7 +100,24 @@ export function Productivity({
   const [repeatZone, setRepeatZone] = useState(deviceZone);
   const [taskDone, setTaskDone] = useState(false);
   const [working, setWorking] = useState(false);
+  const [initiative, setInitiative] = useState(() => {
+    try {
+      return readTaskInitiative(localStorage.getItem(taskInitiativeKey));
+    } catch {
+      return readTaskInitiative(null);
+    }
+  });
   const busy = useRef(false);
+  const [lastBoundary, setLastBoundary] = useState(0);
+  useEffect(() => {
+    if (mode !== "tasks" || !initiative.enabled) return;
+    const now = Date.now();
+    const next = nextSuggestionChange(tasks, initiative, now);
+    if (next === null) return;
+    const timer = window.setTimeout(() => setLastBoundary(Date.now()),
+      Math.min(2147483647, Math.max(1, next - now)));
+    return () => window.clearTimeout(timer);
+  }, [tasks, initiative, mode, lastBoundary]);
   const channel = useRef<BroadcastChannel | null>(null);
   const load = useCallback(async () => {
     if (mode === "tasks") setTasks(await request("/tasks"));
@@ -123,6 +148,27 @@ export function Productivity({
       window.removeEventListener("wiley-data-updated", changed);
     };
   }, [load]);
+  useEffect(() => {
+    if (mode !== "tasks") return;
+    const receive = (event: StorageEvent) => {
+      if (event.key === taskInitiativeKey || event.key === null)
+        setInitiative(readTaskInitiative(event.newValue));
+    };
+    window.addEventListener("storage", receive);
+    return () => window.removeEventListener("storage", receive);
+  }, [mode]);
+  function saveInitiative(value: TaskInitiative) {
+    try {
+      localStorage.setItem(taskInitiativeKey, JSON.stringify(value));
+      setInitiative(value);
+    } catch (error) {
+      onError(error);
+    }
+  }
+  const suggested =
+    mode === "tasks" && !working && !editing && !title.trim()
+      ? getTaskSuggestion(tasks, initiative, Date.now())
+      : null;
   const run = async (action: () => Promise<void>) => {
     if (busy.current) return;
     busy.current = true;
@@ -238,6 +284,55 @@ export function Productivity({
           </p>
         </div>
       </div>
+      {mode === "tasks" && (
+        <label className="checkbox">
+          <input
+            type="checkbox"
+            checked={initiative.enabled}
+            onChange={(event) =>
+              saveInitiative({ ...initiative, enabled: event.target.checked })
+            }
+          />
+          Подсказывать о просроченных задачах
+        </label>
+      )}
+      {mode === "tasks" && initiative.enabled && <details>
+        <summary>Частота подсказок и тихие часы</summary>
+        <label>Скрывать после отклонения
+          <select value={initiative.snoozeHours ?? 24}
+            onChange={e => saveInitiative({...initiative, snoozeHours: Number(e.target.value)})}>
+            {[4,24,72].map(h => <option key={h} value={h}>{h} ч</option>)}
+          </select>
+        </label>
+        <label><input type="checkbox" checked={initiative.quietStart !== undefined}
+          onChange={e => saveInitiative({...initiative, quietStart: e.target.checked ? 22 : undefined,
+            quietEnd: e.target.checked ? 8 : undefined})}/> Тихие часы по местному времени</label>
+        {initiative.quietStart !== undefined && (["quietStart","quietEnd"] as const).map(field =>
+          <label key={field}>{field === "quietStart" ? "С" : "До"}
+            <select value={initiative[field]} onChange={e => saveInitiative({...initiative,[field]: Number(e.target.value)})}>
+              {Array.from({length:24},(_,h) => <option key={h} value={h}>{String(h).padStart(2,"0")}:00</option>)}
+            </select>
+          </label>)}
+      </details>}
+      {suggested && (
+        <aside
+          className="card task-suggestion"
+          aria-label="Просроченная задача"
+        >
+          <p>Просрочено · {suggested.title}</p>
+          <button
+            className="subtle"
+            onClick={() =>
+              saveInitiative({
+                ...initiative,
+                mutedUntil: Date.now() + (initiative.snoozeHours ?? 24) * TASK_SUGGESTION_COOLDOWN / 24,
+              })
+            }
+          >
+            {initiative.snoozeHours === 4 ? "Скрыть на 4 часа" : initiative.snoozeHours === 72 ? "Скрыть на 72 часа" : "Скрыть на 24 часа"}
+          </button>
+        </aside>
+      )}
       <form
         className="card"
         onSubmit={(event) => {

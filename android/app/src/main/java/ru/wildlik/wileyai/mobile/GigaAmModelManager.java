@@ -138,9 +138,11 @@ final class GigaAmModelManager {
         }
     }
     private interface Work { void run() throws Exception; }
+    private volatile boolean downloading;
+    boolean downloading() { return downloading; }
     private void start(boolean resume, Work work) {
         if (busy || closed) return;
-        busy = true; percent = -1; cancelled.set(false); began = android.os.SystemClock.elapsedRealtime(); phase = "Подготовка"; detail = "Подготовка…"; changed();
+        downloading = resume; busy = true; percent = -1; cancelled.set(false); began = android.os.SystemClock.elapsedRealtime(); phase = "Подготовка"; detail = "Подготовка…"; changed();
         worker.execute(() -> {
             try {
                 if (closed || cancelled.get()) throw new InterruptedIOException();
@@ -153,7 +155,7 @@ final class GigaAmModelManager {
             catch (Exception error) {
                 detail = cancelled.get() ? "Остановлено. Загрузку можно продолжить; прежняя модель сохранена." : describe(error);
                 saveDiagnostic(cancelled.get() ? "stopped" : "error", error);
-            } finally { connection = null; busy = false; percent = -1; changed(); }
+            } finally { connection = null; downloading = false; busy = false; percent = -1; changed(); }
         });
     }
     private static String describe(Exception error) {

@@ -11,6 +11,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import commands, providers, intent_interpreter
+from .private_generation import local_processing
 from .routines import Step
 from .tools import OpenTools
 
@@ -118,12 +119,13 @@ async def propose(settings, text, tools):
     )
     output = ""
     try:
-        async with asyncio.timeout(60):
-            async with aclosing(providers.chat(settings.model_copy(update={"temperature": 0}), [{"role": "system", "content": prompt}, {"role": "user", "content": text}])) as stream:
-                async for part in stream:
-                    output += part
-                    if len(output) > 2000:
-                        raise ValueError("Слишком длинный ответ классификатора")
+        with local_processing(tools.store.root):
+            async with asyncio.timeout(60):
+                async with aclosing(providers.chat(settings.model_copy(update={"temperature": 0}), [{"role": "system", "content": prompt}, {"role": "user", "content": text}])) as stream:
+                    async for part in stream:
+                        output += part
+                        if len(output) > 2000:
+                            raise ValueError("Слишком длинный ответ классификатора")
         value = output.strip()
         if re.fullmatch(r"```(?:json)?\s*\{.*\}\s*```", value, re.S):
             value = re.sub(r"^```(?:json)?\s*|\s*```$", "", value)

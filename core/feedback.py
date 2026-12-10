@@ -62,7 +62,7 @@ def faults(path, days):
             and (row.get("code") is None or type(row["code"]) is int)]
 
 
-def entries(settings, update_state, description, fault_file=None):
+def entries(settings, update_state, description, fault_file=None, *, memory=None):
     return {
         "system.json": json.dumps({
             "wileyai": VERSION, "os": platform.system(), "os_version": platform.release(),
@@ -77,6 +77,7 @@ def entries(settings, update_state, description, fault_file=None):
             "retention_days": update_state["retention_days"],
             "update_events": update_state["history"],
             "process_faults": faults(fault_file, update_state["retention_days"]),
+            "memory": memory or {},
         }, indent=2),
         "description.txt": description,
     }

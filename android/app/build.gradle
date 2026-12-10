@@ -16,6 +16,7 @@ def gitDirty = !providers.exec {
 }.standardOutput.asText.get().trim().isEmpty()
 def buildId = UUID.randomUUID().toString()
 def upgradeProbeVersion = providers.gradleProperty('wileyUpgradeProbeVersion').orNull
+def visQa = providers.gradleProperty('wileyVisQa').isPresent()
 if (upgradeProbeVersion && !(upgradeProbeVersion ==~ /(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})/)) {
     throw new GradleException('Invalid isolated upgrade probe version')
 }
@@ -33,10 +34,10 @@ android {
     namespace 'ru.wildlik.wileyai.mobile'
     compileSdk 34
     ndkVersion '28.2.13676358'
-    if (upgradeProbeVersion || providers.gradleProperty('wileyReleaseTest').isPresent()) testBuildType 'release'
+    if (upgradeProbeVersion || visQa || providers.gradleProperty('wileyReleaseTest').isPresent()) testBuildType 'release'
     externalNativeBuild { cmake { path file('src/main/cpp/CMakeLists.txt'); version '3.31.6' } }
     defaultConfig {
-        applicationId 'ru.wildlik.wileyai.mobile'
+        applicationId (visQa ? 'ru.wildlik.wileyai.mobile.visqa' : 'ru.wildlik.wileyai.mobile')
         minSdk 26
         targetSdk 34
         buildConfigField "boolean", "DIAGNOSTIC", "false"
@@ -54,7 +55,10 @@ android {
     // Research weights may depend on local voice samples. Include them only in debug.
     sourceSets.debug.assets.srcDir(layout.buildDirectory.dir('generated/wake-research-assets'))
     sourceSets.main.assets.srcDir(layout.buildDirectory.dir('generated/public-voice-assets'))
-    defaultConfig { manifestPlaceholders = [appLabel: "WileyAI", pairScheme: "wileyai"] }
+    defaultConfig {
+        manifestPlaceholders = [appLabel: visQa ? 'WileyAI VIS QA' : 'WileyAI',
+                                pairScheme: visQa ? 'wileyai-visqa' : 'wileyai']
+    }
     signingConfigs {
         debug {
             storeFile file('../../local/android-signing/wiley-debug.keystore')

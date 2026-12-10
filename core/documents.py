@@ -1,6 +1,8 @@
 from io import BytesIO
 import heapq
+import json
 import re
+from zipfile import ZipFile
 from .memory import STOP_WORDS, normalized
 
 
@@ -11,6 +13,14 @@ def extract(name: str, data: bytes) -> str:
             text = data.decode("utf-8-sig")
         except UnicodeDecodeError:
             text = data.decode("cp1251")
+    elif suffix == "json":
+        try:
+            text = data.decode("utf-8-sig")
+            if len(text) > 1_000_000:
+                raise ValueError("JSON превышает миллион символов")
+            json.loads(text)
+        except (UnicodeError, RecursionError, ValueError):
+            raise ValueError("Нужен корректный JSON в UTF-8 длиной до миллиона символов") from None
     elif suffix == "pdf":
         from pypdf import PdfReader
         reader = PdfReader(BytesIO(data))
@@ -23,6 +33,11 @@ def extract(name: str, data: bytes) -> str:
     elif suffix == "docx":
         from docx import Document
         from docx.oxml.ns import qn
+        # python-docx loads related package parts before text extraction.
+        with ZipFile(BytesIO(data)) as package:
+            entries = package.infolist()
+            if len(entries) > 4096 or sum(entry.file_size for entry in entries) > 64 * 1024 * 1024:
+                raise ValueError("Распакованный DOCX превышает предел в 64 МиБ или 4096 частей")
         document = Document(BytesIO(data))
         def paragraphs(element):
             # Includes nested tables, hyperlinks and text boxes, in XML reading order.
@@ -43,7 +58,7 @@ def extract(name: str, data: bytes) -> str:
                     parts.append("\n".join(paragraphs(part._element)))
         text = "\n".join(part for part in parts if part)
     else:
-        raise ValueError("Поддерживаются TXT, MD, CSV, PDF с текстом и DOCX")
+        raise ValueError("Поддерживаются TXT, MD, JSON, CSV, PDF с текстом и DOCX")
     if not text.strip():
         raise ValueError("Текст не найден. OCR сканов ещё не подключён.")
     if len(text) > 1_000_000:

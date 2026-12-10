@@ -23,15 +23,19 @@ final class LlmModels {
     private final ExecutorService worker = Executors.newSingleThreadExecutor(); private final Handler main = new Handler(Looper.getMainLooper());
     private final AtomicBoolean cancel = new AtomicBoolean(); private volatile HttpURLConnection connection;
     private volatile boolean busy, closed; private volatile Path active; private volatile String status = "Проверяю модель…"; private volatile int progress = -1;
+    private volatile long downloaded = -1;
     LlmModels(Context context, Runnable changed) { this.context = context.getApplicationContext(); this.changed = changed; base = context.getFilesDir().toPath().resolve("llm-models"); part = base.resolve("qwen3-06b.part"); worker.execute(() -> { try { Files.createDirectories(base); active = readActive(base); status = active == null ? "Не установлена" : "Qwen3 0.6B установлена"; } catch (Exception error) { status = "Не удалось открыть модель. Файлы сохранены; повторите установку."; } notifyChanged(); }); }
     static Path readActive(Path base) throws IOException { return GgufInstaller.active(base, BYTES); }
     Path active() { return active; } boolean busy() { return busy; } String status() { return status; } int progress() { return progress; }
+    long downloaded() { return downloaded; }
     private void notifyChanged() { main.post(() -> { if (!closed) changed.run(); }); }
     private void check() throws IOException { if (cancel.get()) throw new InterruptedIOException("Установка остановлена"); }
     void pause() { cancel.set(true); HttpURLConnection current = connection; if (current != null) current.disconnect(); }
     private interface Work { void run() throws Exception; }
+    private volatile boolean downloading;
+    boolean downloading() { return downloading; }
     private void start(boolean resume, Work action) {
-        if (busy || closed) return; busy = true; cancel.set(false); progress = -1; status = "Подготовка…"; notifyChanged();
+        if (busy || closed) return; downloading = resume; busy = true; cancel.set(false); progress = -1; status = "Подготовка…"; notifyChanged();
         worker.execute(() -> {
             try {
                 Files.createDirectories(base); if (!LocalLlmNative.supported()) throw new IOException("GGUF доступен только на поддерживаемом 64-битном Android");
@@ -47,7 +51,7 @@ final class LlmModels {
                 status = "Qwen3 0.6B установлена и проверена движком. Можно открыть чат телефона.";
             } catch (OutOfMemoryError error) { status = "Недостаточно памяти для модели; прежняя модель сохранена"; }
             catch (Exception | LinkageError error) { status = cancel.get() ? "Остановлено. Загрузку можно продолжить." : error.getMessage() == null ? "Не удалось установить GGUF. Прежняя модель сохранена." : error.getMessage(); }
-            finally { busy = false; progress = -1; connection = null; notifyChanged(); }
+            finally { downloading = false; busy = false; progress = -1; connection = null; notifyChanged(); }
         });
     }
     void download(boolean wifiOnly) {
@@ -57,7 +61,7 @@ final class LlmModels {
             ResumableDownload.download(sources, part, BYTES, SHA256, cancel,
                 url -> ModelDownload.connect(context, wifiOnly, url), new ResumableDownload.Observer() {
                 private long last;
-                public void progress(String source, long done, long total) { if (SystemClock.elapsedRealtime() - last < 250 && done < total) return; last = SystemClock.elapsedRealtime(); progress = (int)(done * 100 / total); status = "Загрузка · " + source + " · " + done / 1048576 + " / " + total / 1048576 + " МиБ"; notifyChanged(); }
+                public void progress(String source, long done, long total) { if (SystemClock.elapsedRealtime() - last < 250 && done < total) return; last = SystemClock.elapsedRealtime(); downloaded = done; progress = (int)(done * 100 / total); status = "Загрузка · " + source + " · " + done / 1048576 + " / " + total / 1048576 + " МиБ"; notifyChanged(); }
                 public void retry(String source, String reason) { status = reason; notifyChanged(); }
                 public void connection(HttpURLConnection current) { connection = current; }
             });

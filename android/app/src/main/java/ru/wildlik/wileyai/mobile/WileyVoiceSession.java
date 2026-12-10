@@ -23,6 +23,7 @@ import java.util.List;
 /** Small assistant surface; never consumes screenshots, assist structures or foreground app data. */
 final class WileyVoiceSession extends VoiceInteractionSession implements HandsFreeService.Host {
     private final Context context; private final WileyTheme theme;
+    private LiveBarView liveBar;
     private TextView status, heard, answer, subtitle; private NeonVoiceView wave,mark; private LinearLayout choices; private ScrollView messages; private boolean visible;
     WileyVoiceSession(Context context) { super(context); this.context = context; theme = WileyTheme.resolve(context, new SettingsRepository(context).theme()); }
     @Override public void onCreate() { super.onCreate(); setDisabledShowContext(SHOW_WITH_ASSIST | SHOW_WITH_SCREENSHOT); }
@@ -83,6 +84,8 @@ final class WileyVoiceSession extends VoiceInteractionSession implements HandsFr
         status=text("Готовлю микрофон…",16,0xfff2f5ff);status.setMaxLines(2);labels.addView(status);subtitle=text("",12,0xff929bb6);subtitle.setMaxLines(1);labels.addView(subtitle);
         Button settings=voiceControl(true,()->{startAssistantActivity(new Intent(context,MainActivity.class).setAction(HandsFreeService.SETTINGS));hide();});settings.setContentDescription("Настройки");top.addView(settings,new LinearLayout.LayoutParams(dp(48),dp(48)));
         Button cancel=voiceControl(false,this::hide);cancel.setContentDescription("Отмена");LinearLayout.LayoutParams cancelParams=new LinearLayout.LayoutParams(dp(48),dp(48));cancelParams.setMarginStart(dp(4));top.addView(cancel,cancelParams);
+        liveBar = new LiveBarView(context, theme, null, null);
+        panel.addView(liveBar, new LinearLayout.LayoutParams(-1, -2));
         wave=new NeonVoiceView(context,false);if(context.getResources().getConfiguration().screenWidthDp>=600)labels.addView(wave,new LinearLayout.LayoutParams(-1,dp(72)));else panel.addView(wave,new LinearLayout.LayoutParams(-1,dp(72)));
         android.content.SharedPreferences prefs=context.getSharedPreferences("wiley-mobile",0);int style=prefs.getInt("neon_intensity",2);boolean logoOn=prefs.getBoolean("neon_logo",true),reduce=prefs.getBoolean("neon_reduce",false);mark.configure(style,logoOn,reduce);wave.configure(style,logoOn,reduce);
         messages = new ScrollView(context) {
@@ -101,6 +104,7 @@ final class WileyVoiceSession extends VoiceInteractionSession implements HandsFr
     @Override public void onShow(Bundle args, int flags) {
         super.onShow(args, flags); visible = true;DiagnosticLog.event(DiagnosticJournal.Event.VOICE_WINDOW_SHOW,0);
         var prefs=context.getSharedPreferences("wiley-mobile",0);int style=prefs.getInt("neon_intensity",2);boolean logoOn=prefs.getBoolean("neon_logo",true),reduce=prefs.getBoolean("neon_reduce",false);if(wave!=null)wave.configure(style,logoOn,reduce);if(mark!=null)mark.configure(style,logoOn,reduce);
+        if(liveBar!=null)liveBar.start();
         if(wave!=null)wave.paused(false);if(mark!=null)mark.paused(false);
         if (!HandsFreeService.answering() && choices != null) choices.removeAllViews();
         GigaAmRuntime.preloadIfSelected(context); // The first request must not wait for weights.
@@ -109,8 +113,8 @@ final class WileyVoiceSession extends VoiceInteractionSession implements HandsFr
         try { HandsFreeService.request(context, this,args!=null && args.getBoolean("conversation",false),
             args==null?0:args.getLong("wiley_wake_id")); } catch (RuntimeException denied) { show("Откройте WileyAI и включите голосовой режим в настройках", "", ""); }
     }
-    @Override public void onHide() { DiagnosticLog.event(DiagnosticJournal.Event.VOICE_WINDOW_HIDE,0);visible = false;if(wave!=null)wave.paused(true);if(mark!=null)mark.paused(true); HandsFreeService.detached(this); super.onHide(); }
-    @Override public void onDestroy() { visible = false; HandsFreeService.detached(this); super.onDestroy(); }
+    @Override public void onHide() { DiagnosticLog.event(DiagnosticJournal.Event.VOICE_WINDOW_HIDE,0);visible = false;if(liveBar!=null)liveBar.stop();if(wave!=null)wave.paused(true);if(mark!=null)mark.paused(true); HandsFreeService.detached(this); super.onHide(); }
+    @Override public void onDestroy() { visible = false; if(liveBar!=null)liveBar.stop(); HandsFreeService.detached(this); super.onDestroy(); }
     @Override public boolean voiceOverlay(){return visible;}
     @Override public void show(String state,String transcript,String reply){
         if(!visible||status==null)return;status.setText(state);heard.setText(transcript);answer.setText(reply);

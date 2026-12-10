@@ -11,7 +11,8 @@ def test_wake_keeps_same_capture_until_consumer_closes(tmp_path):
         pytest.skip('JDK required')
     stubs = {
         'android/Manifest.java': 'package android; public class Manifest { public static class permission { public static final String RECORD_AUDIO="audio"; }}',
-        'android/content/Context.java': 'package android.content; public class Context { public Context getApplicationContext(){return this;} public int checkSelfPermission(String s){return 0;} }',
+        'android/content/Context.java': 'package android.content; public class Context { public static final String ACTIVITY_SERVICE="activity"; public Context getApplicationContext(){return this;} public int checkSelfPermission(String s){return 0;} public Object getSystemService(String n){return new android.app.ActivityManager();} }',
+        'android/app/ActivityManager.java': 'package android.app; public class ActivityManager { public static class MemoryInfo { public long availMem=1073741824; public boolean lowMemory; } public void getMemoryInfo(MemoryInfo m){} }',
         'android/content/pm/PackageManager.java': 'package android.content.pm; public class PackageManager { public static final int PERMISSION_GRANTED=0; }',
         'android/os/Looper.java': 'package android.os; public class Looper { public static Looper getMainLooper(){return new Looper();} }',
         'android/os/Handler.java': 'package android.os; public class Handler { public Handler(Looper l){} public boolean post(Runnable r){r.run();return true;} }',
@@ -31,9 +32,14 @@ def test_wake_keeps_same_capture_until_consumer_closes(tmp_path):
         'org/json/JSONObject.java': '''package org.json; public class JSONObject {public JSONObject(String s){} public JSONArray optJSONArray(String s){return new JSONArray();}
           public String optString(String s){return "вайли";}public double optDouble(String s,double fallback){return s.equals("end")?0.03125:1.0;}}''',
         'org/json/JSONArray.java': 'package org.json; public class JSONArray {public int length(){return 1;}public JSONObject getJSONObject(int i){return new JSONObject("");}}',
+        'org/vosk/LibVosk.java': 'package org.vosk; public class LibVosk { public static void setLogLevel(LogLevel l){} }',
+        'org/vosk/LogLevel.java': 'package org.vosk; public enum LogLevel { WARNINGS }',
+        'org/vosk/Model.java': 'package org.vosk; public class Model {}',
         'org/vosk/Recognizer.java': '''package org.vosk; public class Recognizer implements AutoCloseable {
-          public Recognizer(Object m,int s,String g){} public void reset(){} public void setWords(boolean b){}public boolean acceptWaveForm(short[] b,int n){return true;}
-          public String getResult(){return "{}";}public void close(){} }''',
+          private boolean command;
+          public Recognizer(Object m,int s,String g){} public Recognizer(Object m,int s){command=true;}
+          public void reset(){} public void setWords(boolean b){}public boolean acceptWaveForm(short[] b,int n){if(command && (n!=3||b[0]!=500||b[2]!=502))throw new AssertionError("command PCM");return true;}
+          public String getResult(){return "{}";} public String getFinalResult(){return "{}";} public String getPartialResult(){return "{}";} public void close(){} }''',
         'ru/wildlik/wileyai/mobile/WakeStubs.java': '''package ru.wildlik.wileyai.mobile; import java.nio.file.Path;
           class SpeechRuntime {static Lease acquire(Path p){return new Lease();}static class Lease implements AutoCloseable {Object model(){return new Object();}public void close(){}}}
           class WakeComparison {
@@ -74,10 +80,19 @@ def test_wake_keeps_same_capture_until_consumer_closes(tmp_path):
             static void savePostAudioAsync(android.content.Context c,String id,short[] p,int l){}
           }
           class AudioRouteManager {
-            static class EffectsSession implements AutoCloseable { public void close(){} }
+            static class EffectsSession implements AutoCloseable { boolean aecAttached,nsAttached; public void close(){} }
             static EffectsSession attachEffects(android.content.Context c,android.media.AudioRecord r,boolean f){return new EffectsSession();}
             static String describeMicRoute(android.media.AudioRecord r){return "STUB";}
+            static int routedInput(android.media.AudioRecord r){return 0;}
+            static boolean clientSilenced(android.media.AudioRecord r){return false;}
+            static boolean microphoneUnavailable(android.content.Context c){return false;}
+            static int commandAudioSource(android.content.Context c){return 1;}
+            static class Watch implements AutoCloseable { public void close(){} }
+            static Watch watchCapture(android.content.Context c,VoiceTelemetry.Capture owner,android.media.AudioRecord r,Runnable cb){return new Watch();}
           }
+          class GigaAmSpeechEngine { enum Stage { ENDPOINT } }
+          class VoiceSpectrum {float[] analyze(short[] b,int n){return new float[0];}}
+          class NeonWaveMath {static class LevelNormalizer {float observe(double level){return 0;}}}
           class HandsFreeService { static boolean acousticSpeaking(){return false;} }
           class WakeVocabulary {static String grammar(Object m,String p){return "";}}
           class H2Shadow {
@@ -86,8 +101,11 @@ def test_wake_keeps_same_capture_until_consumer_closes(tmp_path):
             static void end(long id){}
             static void voskAccepted(){accepted++;}
           }
-          class DiagnosticJournal {enum Event {WAKE_START,AUDIO_RECORD_COUNT,WAKE_READY,WAKE_READ_SAMPLES,WAKE_DECODER_FINALS,WAKE_REJECTED_FINALS,WAKE_DETECTION_SAMPLE,WAKE_DETECTION_LAG_MS,PCM_BOUNDARY_SAMPLE,PCM_BUFFERED_SAMPLES,WAKE_STOP_REASON,WAKE_PREFIX_ENABLED,WAKE_PREFIX_RECOVERY_US}}
-          class DiagnosticLog {static void event(DiagnosticJournal.Event e,long v){}}
+          class DiagnosticJournal {enum Event {WAKE_START,AUDIO_RECORD_COUNT,WAKE_READY,WAKE_FIRST_PCM,WAKE_AUDIO_RELEASE,WAKE_READ_SAMPLES,WAKE_DECODER_FINALS,WAKE_REJECTED_FINALS,WAKE_DETECTION_SAMPLE,WAKE_DETECTION_LAG_MS,PCM_BOUNDARY_SAMPLE,PCM_BUFFERED_SAMPLES,WAKE_STOP_REASON,WAKE_PREFIX_ENABLED,WAKE_PREFIX_RECOVERY_US,
+            TURN_MIC_SOURCE,TURN_AUDIO_EFFECTS,TURN_PCM_FIRST_MS,TURN_STT_FIRST_WORD_MS,TURN_PCM_BLOCKS,TURN_PCM_SAMPLES,TURN_CAPTURE_MS,TURN_RMS,TURN_BACKGROUND_RMS,TURN_STT_END_REASON,
+            PCM_DELIVERED_SAMPLES,PCM_ACCEPTED_SAMPLES,PCM_OVERFLOW_SAMPLES,PCM_DISCARDED_SAMPLES}}
+          class DiagnosticLog {static void event(DiagnosticJournal.Event e,long v){}
+            static void lifecycle(DiagnosticJournal.Event e,int v){}}
           class AcousticDiagnostics {
             static AcousticDiagnostics active; int samples, candidates;
             static AcousticDiagnostics current(){return active;} boolean capturingInput(){return true;}
@@ -133,6 +151,25 @@ def test_wake_keeps_same_capture_until_consumer_closes(tmp_path):
             if(H2Shadow.samples!=3*2048 || H2Shadow.accepted!=3)throw new AssertionError("observer must not consume handoff tail");
             if(observer.samples!=4096||observer.candidates!=1)
               throw new AssertionError("acoustic tap must see the same capture and the handoff tail");
+            PcmHandoff source=new PcmHandoff(8,16);
+            source.append(new short[]{-1,500,501,502},4);
+            source.activate(1);
+            OfflineSpeechEngine engine=new OfflineSpeechEngine(new android.content.Context());
+            CountDownLatch completed=new CountDownLatch(1);
+            AtomicReference<String> output=new AtomicReference<>();
+            AtomicInteger readyCalls=new AtomicInteger();
+            engine.startFromPcm(Paths.get("fake"),new OfflineSpeechEngine.Listener(){
+              public void ready(Runnable start){readyCalls.incrementAndGet();start.run();}
+              public void state(String text){}
+              public void partial(String text){}
+              public void result(String text){output.set(text);}
+              public void error(String text){fail.set(new AssertionError(text));}
+              public void finished(){completed.countDown();}
+            },15000,source);
+            if(!completed.await(5,TimeUnit.SECONDS)||fail.get()!=null||!"вайли".equals(output.get())
+                ||readyCalls.get()!=0||android.media.AudioRecord.count!=4||source.isActive()
+                ||source.stats().deliveredSamples()!=3)throw new AssertionError("Vosk must consume retained PCM exactly once without opening a microphone",fail.get());
+            engine.close();
           }}''',
     }
     paths = []
@@ -142,7 +179,7 @@ def test_wake_keeps_same_capture_until_consumer_closes(tmp_path):
         path.write_text(code, encoding='utf8')
         paths.append(path)
     src = Path(__file__).resolve().parents[1] / 'android/app/src/main/java/ru/wildlik/wileyai/mobile'
-    paths += [src / x for x in ('PcmRingBuffer.java', 'PcmHandoff.java', 'VoiceTelemetry.java', 'WakePhrase.java', 'WakeActivation.java', 'WakeFinalPrefix.java', 'WakeEngine.java')]
+    paths += [src / x for x in ('PcmRingBuffer.java', 'PcmHandoff.java', 'VoiceTelemetry.java', 'WakePhrase.java', 'WakeActivation.java', 'WakeFinalPrefix.java', 'WakeEngine.java', 'OfflineSpeechEngine.java')]
     result = subprocess.run([javac, '-encoding', 'UTF-8', '-d', str(tmp_path), *map(str, paths)], capture_output=True, text=True, timeout=45)
     assert result.returncode == 0, result.stderr
     result = subprocess.run([java, '-cp', str(tmp_path), 'ru.wildlik.wileyai.mobile.WakeHandoffProbe'], capture_output=True, text=True, timeout=15)

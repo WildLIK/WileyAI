@@ -224,6 +224,29 @@ def test_chat_actions_do_not_call_llm_and_share_voice_context(tmp_path, monkeypa
         assert api.post("/chat", json={"text": "Привет", "timezone": "Bad/Timezone"}).status_code == 422
 
 
+def test_spoken_task_summary_uses_local_store_and_overdue_filter(tmp_path, monkeypatch):
+    async def forbidden(*args, **kwargs):
+        raise AssertionError("A task list reached a model")
+        yield ""
+    monkeypatch.setattr(providers, "chat", forbidden)
+    with TestClient(create_app(tmp_path, TOKEN), headers={"Authorization":"Bearer "+TOKEN}) as api:
+        def say(text):
+            response = api.post("/chat", json={"text": text, "mode":"conversation", "timezone":ZONE})
+            assert response.status_code == 200 and '"type": "done"' in response.text
+            return response.text
+        assert '"changed": ["tasks"]' in say("Запомни задачу собрать макет")
+        assert "собрать макет" in say("Что у меня осталось?")
+        scoped = Store(tmp_path)
+        scoped.save_task("Просроченная строка", "todo", "2020-01-01T12:00:00+05:00")
+        scoped.save_task("Будущая строка", "todo", "2099-01-01T00:00:00Z")
+        scoped.save_task("Завершённая строка", "todo", "2020-01-01T00:00:00Z", done=True)
+        scoped.save_task("Посторонний будильник", "alarm", "2099-01-01T00:00:00Z")
+        text = say("Какие задачи просрочены?")
+        assert "Просроченная строка" in text
+        assert all(value not in text for value in ("Будущая строка","Завершённая строка","Посторонний будильник","собрать макет"))
+        assert Workflows(scoped).handle("Не запоминай задачу удалять макет", ZONE) is None
+
+
 # ── Recurring reminders ─────────────────────────────────────────────────────
 
 import json as _json

@@ -40,6 +40,35 @@ function PairingCode({ value }: { value: string }) {
   );
 }
 
+function MemoryPermissions({ peer }: { peer: string }) {
+  const [categories, setCategories] = useState<string[] | null>(null);
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const path = `/mobile/devices/${peer}/memory`;
+  useEffect(() => {
+    let active = true;
+    request<{categories:string[]}>(path).then(value => {
+      if (active) setCategories(value.categories);
+    }).catch(() => { if (active) setError("Не удалось прочитать разрешение"); });
+    return () => { active = false; };
+  }, [path]);
+  return <details>
+    <summary>Обмен личной памятью</summary>
+    <p className="help">Телефон сможет получать, изменять и удалять записи выбранных категорий при запуске обмена владельцем.</p>
+    {([["fact","Факты"],["preference","Предпочтения"]] as const).map(([id,label]) =>
+      <label key={id}><input type="checkbox" checked={categories?.includes(id) || false}
+        disabled={!categories || saving} onChange={async event => {
+          if (!categories) return;
+          const next = event.target.checked ? [...categories, id] : categories.filter(value => value !== id);
+          setSaving(true); setError("");
+          try { setCategories((await request<{categories:string[]}>(path, "PUT", {categories:next})).categories); }
+          catch { setError("Не удалось сохранить разрешение"); }
+          finally { setSaving(false); }
+        }}/> {label}</label>)}
+    {error && <span role="alert">{error}</span>}
+  </details>;
+}
+
 export function MobilePanel() {
   const [state, setState] = useState<State | null>(null);
   const [address, setAddress] = useState("");
@@ -208,6 +237,7 @@ export function MobilePanel() {
         state.devices.map((device) => (
           <div className="installed-row" key={device.id}>
             <span>{device.name}</span>
+            <MemoryPermissions peer={device.id}/>
             <button
               className="outline"
               disabled={busy}

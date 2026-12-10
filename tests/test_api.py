@@ -1,4 +1,5 @@
 from fastapi.testclient import TestClient
+import psutil
 import pytest
 
 from core.api import create_app
@@ -81,15 +82,21 @@ def test_remember_chat_without_model(api):
 
 
 def test_model_stream_receives_memory_and_document_as_data(api, monkeypatch):
+    from core import memory_privacy
+
+    async def verified(*_):
+        return True
+
+    monkeypatch.setattr(memory_privacy, "verified_local", verified)
     captured = []
-    async def fake_chat(settings, messages):
+    async def fake_chat(settings, messages, **options):
         captured.extend(messages)
         yield "Ответ "
         yield "по источнику"
     monkeypatch.setattr(providers, "chat", fake_chat)
     api.post("/memories", json={"text": "Предпочитаю русский"})
     doc = api.post("/documents", files={"file": ("план.txt", "Срок: пятница".encode(), "text/plain")}).json()
-    result = api.post("/chat", json={"text": "Какой срок?", "document_ids": [doc["id"]]})
+    result = api.post("/chat", json={"text": "Какой срок и предпочитаю ли я русский?", "document_ids": [doc["id"]]})
     assert '"type": "done"' in result.text
     assert "Предпочитаю русский" in captured[0]["content"]
     assert "план.txt" in captured[0]["content"]
@@ -121,14 +128,20 @@ def test_preview_never_opens_target(api, tmp_path, monkeypatch):
 
 
 def test_conversation_uses_personality_memory_and_previous_turn(api, monkeypatch):
+    from core import memory_privacy
+
+    async def verified(*_):
+        return True
+
+    monkeypatch.setattr(memory_privacy, "verified_local", verified)
     captured = []
-    async def fake_chat(settings, messages):
+    async def fake_chat(settings, messages, **options):
         captured.append(messages)
         yield "Давай обсудим это."
     monkeypatch.setattr(providers, "chat", fake_chat)
     api.post("/memories", json={"text": "Мне нравится астрономия"})
     api.post("/chat", json={"text": "Сегодня смотрел на звёзды", "mode": "conversation"})
-    result = api.post("/chat", json={"text": "Что думаешь об этом?", "mode": "conversation"})
+    result = api.post("/chat", json={"text": "Что думаешь об астрономии?", "mode": "conversation"})
     assert '"type": "done"' in result.text
     messages = captured[-1]
     assert "разговор голосом" in messages[0]["content"]
@@ -136,13 +149,19 @@ def test_conversation_uses_personality_memory_and_previous_turn(api, monkeypatch
     assert "Мне нравится астрономия" in messages[0]["content"]
     assert messages[1] == {"role": "user", "content": "Сегодня смотрел на звёзды"}
     assert messages[2] == {"role": "assistant", "content": "Давай обсудим это."}
-    assert messages[-1]["content"] == "Что думаешь об этом?"
+    assert messages[-1]["content"] == "Что думаешь об астрономии?"
 
 
 def test_incomplete_answer_is_saved_and_its_tail_survives_for_continuation(api, monkeypatch):
+    from core import memory_privacy
+
+    async def verified(*_):
+        return True
+
+    monkeypatch.setattr(memory_privacy, "verified_local", verified)
     captured = []
     partial = "Длинный ответ. " * 400 + "Конец: Нужен ли разбор главы?"
-    async def model(settings, messages):
+    async def model(settings, messages, **options):
         captured.append(messages)
         if len(captured) == 1:
             yield partial
@@ -182,13 +201,17 @@ def test_local_results_use_persona_gender_without_rewriting_quoted_content(gende
 
 def test_voice_prepare_loads_selected_components_without_dialogue(api, monkeypatch):
     calls = []
+    memory = psutil.virtual_memory()._replace(available=8 * 2**30, total=16 * 2**30)
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: memory)
+    config = api.get("/settings").json()
+    api.put("/settings", json={**config, "speak_answers": True}).raise_for_status()
     monkeypatch.setattr(Voice, "prepare", lambda self, model, engine, speaker: calls.append((model, engine, speaker)))
     async def prepare(settings):
         calls.append(settings.model)
     monkeypatch.setattr(providers, "prepare", prepare)
     assert api.post("/voice/prepare").json() == {"ok": True}
     assert ("small", "silero", "") in calls
-    assert "qwen3.5:4b" in calls
+    assert "qwen3.5:4b" not in calls
     assert api.get("/messages").json() == []
 
 

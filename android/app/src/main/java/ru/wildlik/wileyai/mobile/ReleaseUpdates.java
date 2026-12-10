@@ -33,6 +33,8 @@ final class ReleaseUpdates {
             "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"));
     private static final long MAX_APK = 2L * 1024 * 1024 * 1024;
     private static final long CHECK_INTERVAL = 6 * 3600_000L;
+    static final LiveBarState.Source LIVE = new LiveBarState.Source();
+    private static final android.os.Handler MAIN = new android.os.Handler(android.os.Looper.getMainLooper());
     private static volatile State state = new State(null, false, "", 0);
     private static final java.util.concurrent.Executor WORK = java.util.concurrent.Executors.newSingleThreadExecutor();
     static void run(Runnable work) { WORK.execute(work); }
@@ -53,6 +55,7 @@ final class ReleaseUpdates {
                 || (!prefs.contains("channel") && state.checkedAt() > 0
                 && now - prefs.getLong("last_check", 0) < CHECK_INTERVAL))) return;
         State previous = state;
+        MAIN.post(() -> LIVE.begin(1, LiveBarState.Stage.UPDATE, "GitHub Releases", SystemClock.elapsedRealtime()));
         try {
             if (!configured()) throw new IllegalArgumentException("В этой сборке нет доверенного ключа обновлений.");
             Offer offer = find(context);
@@ -65,6 +68,7 @@ final class ReleaseUpdates {
             state = new State(null, false, "Не удалось проверить выпуск. Проверьте интернет и повторите попытку.", now);
         } finally {
             prefs.edit().remove("channel").putLong("last_check", now).apply();
+            MAIN.post(() -> LIVE.finish(1));
         }
     }
 

@@ -137,7 +137,7 @@ def test_real_tls_pair_and_local_core_proxy(tmp_path, monkeypatch):
             writer.write(f"HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
             await writer.drain(); writer.close(); await writer.wait_closed()
         core = await asyncio.start_server(local_core, "127.0.0.1", 0)
-        gateway = MobileGateway(tmp_path, "local-secret-do-not-expose")
+        gateway = MobileGateway(tmp_path, "local-secret-do-not-expose", loopback_only=True)
         monkeypatch.setattr("core.mobile.local_addresses", lambda: ["127.0.0.1"])
         try:
             state = await gateway.start(core.sockets[0].getsockname()[1])
@@ -171,7 +171,7 @@ def test_real_tls_pair_and_local_core_proxy(tmp_path, monkeypatch):
                 assert all(auth == "Bearer local-secret-do-not-expose" for _, auth in requests)
             await gateway.shutdown()
             assert not gateway.status()["running"]
-            restarted = MobileGateway(tmp_path, "local-secret-do-not-expose")
+            restarted = MobileGateway(tmp_path, "local-secret-do-not-expose", loopback_only=True)
             assert restarted.enabled
             restarted_state = await restarted.start(core.sockets[0].getsockname()[1])
             assert restarted_state["running"] and restarted_state["fingerprint"] == state["fingerprint"]

@@ -2,15 +2,15 @@
 
 WileyAI — персональный ассистент для Windows и Android.
 
-## Скачать WileyAI 0.14.45
+## Скачать WileyAI 0.14.60
 
-[Страница выпуска и список изменений](https://github.com/WildLIK/WileyAI/releases/tag/v0.14.45) ·
+[Страница выпуска и список изменений](https://github.com/WildLIK/WileyAI/releases/tag/v0.14.60) ·
 [Все выпуски](https://github.com/WildLIK/WileyAI/releases)
 
-- **Windows 10/11 x64.** Выберите `WileyAI-Setup-0.14.45-x64.exe`. Сверьте SHA‑256
+- **Windows 10/11 x64.** Выберите `WileyAI-Setup-0.14.60-x64.exe`. Сверьте SHA‑256
   с `SHA256SUMS.txt` из этого же выпуска. Установщик работает для текущего
   пользователя без Python, Node.js и Git. Windows может показать неизвестного издателя.
-- **Android 8.0 и новее.** Выберите `WileyAI-Android-0.14.45-release.apk`.
+- **Android 8.0 и новее.** Выберите `WileyAI-Android-0.14.60-release.apk`.
   Android сохраняет данные при обновлении приложения с тем же сертификатом.
   При конфликте с локальной debug-сборкой остановитесь, чтобы сохранить её данные.
   Мастер установки предложит загрузить голосовые модели. При сетевом сбое

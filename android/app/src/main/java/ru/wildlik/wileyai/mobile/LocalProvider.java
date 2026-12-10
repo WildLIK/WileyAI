@@ -16,6 +16,7 @@ final class LocalProvider implements BrainProvider {
         Path model=LlmModels.readActive(context.getFilesDir().toPath().resolve("llm-models"));if(model==null)throw new Exception("Установите локальную модель в «Настройки → Мозг → Локальная модель».");
         StringBuilder prompt=new StringBuilder();for(Map<String,Object> item:messages){String role=(String)item.get("role");String value=String.valueOf(item.getOrDefault("content","")).replace("<|","< | ");prompt.append("<|im_start|>").append(role.equals("system")?"system":role.equals("assistant")?"assistant":"user").append('\n').append(value).append("<|im_end|>\n");}prompt.append("<|im_start|>assistant\n<think>\n\n</think>\n\n");
         if(closed)throw new Exception("Локальный провайдер закрыт");cancel.check();
+        runtime.profileChanged();
         String grammar=planning?StructuredActionAdapter.grammar(tools,StructuredActionAdapter.maxSteps(String.valueOf(messages.get(messages.size()-1).get("content")))):null;
         runtime.profileChanged();
         LocalModelSession.Ticket ticket=runtime.session.generate(LocalLlmRuntime.model(model),prompt.toString(),grammar,
@@ -23,11 +24,23 @@ final class LocalProvider implements BrainProvider {
         active=ticket;cancel.onCancel(ticket::cancel);if(closed)ticket.cancel();
         long deadline=SystemClock.elapsedRealtime()+95000;
         try {
-            while(true){cancel.check();try{
-                LocalModelSession.Output output=ticket.result.get(100,TimeUnit.MILLISECONDS);cancel.check();
-                if(output.stopped())throw new Exception("Запрос остановлен");return new Completion(output.text(),List.of());
-            }catch(TimeoutException waiting){if(SystemClock.elapsedRealtime()>deadline){ticket.cancel();throw new Exception("Модель не завершила ответ вовремя.");}}}
-        }catch(ExecutionException failed){throw new Exception(LocalLlm.safeError(failed));}
+            while(true){try{
+                LocalModelSession.Output output=ticket.result.get(100,TimeUnit.MILLISECONDS);
+                if(output.stopped()||cancel.cancelled()){
+                    ProviderStatus.Code reason=!ticket.timeoutPhase.isEmpty()||cancel.expired()
+                            ?ProviderStatus.Code.TOTAL_TIMEOUT:ProviderStatus.Code.CANCELLED;
+                    if(!planning&&!output.text().isBlank())
+                        throw new LocalModelSession.PartialFailure(output.text(),new ProviderStatus.Failure(reason));
+                    throw new ProviderStatus.Failure(reason);
+                }
+                return new Completion(output.text(),List.of());
+            }catch(TimeoutException waiting){if(SystemClock.elapsedRealtime()>deadline){
+                ticket.cancel();throw new ProviderStatus.Failure(ProviderStatus.Code.STOP_UNCONFIRMED);
+            }}}
+        }catch(ExecutionException failed){
+            if(failed.getCause() instanceof LocalModelSession.PartialFailure partial && !planning)throw partial;
+            throw new Exception(LocalLlm.safeError(failed));
+        }
         finally{ticket.cancel();if(active==ticket)active=null;}
     }
     public void close(){closed=true;LocalModelSession.Ticket ticket=active;if(ticket!=null)ticket.cancel();}

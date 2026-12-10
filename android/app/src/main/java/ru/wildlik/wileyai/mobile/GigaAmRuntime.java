@@ -12,11 +12,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
 final class GigaAmRuntime implements ComponentCallbacks2 {
     private static GigaAmRuntime instance;
     private final Context app;
+    private final AndroidModelResources resources;
     final GigaAmSession session;
     private GigaAmRuntime(Context context) {
         app = context.getApplicationContext();
-        session = new GigaAmSession(new GigaAmSherpa(), () -> memory(app), idleMillis(app),
-            metrics -> android.util.Log.i("WileyAsr", metrics.safeLine()));
+        resources = AndroidModelResources.get(app);
+        session = new GigaAmSession(new GigaAmSherpa(), () -> memory(app),
+            ModelResourcePolicy.idleMillis(profile(), resources.snapshot(), false, resources.visible), this::observe);
+        resources.subscribe(this::profileChanged);
         app.registerComponentCallbacks(this);
     }
     static synchronized GigaAmRuntime get(Context context) { if (instance == null) instance = new GigaAmRuntime(context); return instance; }
@@ -39,19 +42,31 @@ final class GigaAmRuntime implements ComponentCallbacks2 {
             real.resolve(GigaAmModel.DECODER.name()).toString(), real.resolve(GigaAmModel.JOINER.name()).toString(),
             real.resolve(GigaAmModel.TOKENS.name()).toString());
     }
-    static long idleMillis(Context context) {
-        String profile = context.getSharedPreferences("wiley-mobile", Context.MODE_PRIVATE).getString("stt_memory_profile", "balanced");
-        return switch (profile) { case "eco" -> 60000L; case "quality" -> 900000L; default -> 300000L; };
+    private String profile() {
+        return app.getSharedPreferences("wiley-mobile", Context.MODE_PRIVATE).getString("stt_memory_profile", "balanced");
     }
-    void profileChanged() { session.idleTimeout(idleMillis(app)); }
+    private long idleMillis() {
+        return ModelResourcePolicy.idleMillis(profile(), resources.snapshot(), session.reusedRecently(), resources.visible);
+    }
+    void profileChanged() { session.idleTimeout(idleMillis()); }
+    private void observe(GigaAmSession.Metrics metrics) {
+        android.util.Log.i("WileyAsr", metrics.safeLine());
+        if (!"unloaded".equals(metrics.result())) profileChanged();
+    }
     /** Model weights may be prepared before the user speaks; failures surface at recognition time. */
-    void prepare() {
-        try { Path active = GigaAmModelManager.activeModel(app); if (active == null) return; session.prepare(model(active)); }
+    boolean prepare() {
+        if (!ModelResourcePolicy.allowPreload(profile(), resources.snapshot()) || LocalLlmRuntime.hasWorkIfCreated()) return false;
+        try {
+            Path active = GigaAmModelManager.activeModel(app);
+            return active != null && session.prepareIfIdle(model(active));
+        }
         catch (IOException missing) { /* Honest error surfaces when the engine is actually used. */ }
+        return false;
     }
     GigaAmSession.Ticket recognize(float[] samples, int sampleRate, double audioMs) throws IOException {
         Path active = GigaAmModelManager.activeModel(app);
         if (active == null) throw new IOException("Модель GigaAM v3 не установлена. Установите её в «Компоненты → Голос → Распознавание».");
+        profileChanged();
         return session.recognize(model(active), samples, sampleRate, audioMs);
     }
     CompletableFuture<Void> probe(AtomicBoolean cancel) throws IOException {
@@ -61,13 +76,14 @@ final class GigaAmRuntime implements ComponentCallbacks2 {
     }
     String diagnostic() {
         GigaAmSession.Metrics last = session.latest();
-        return last == null ? "Распознаваний GigaAM ещё не было. Профиль удержания: " + idleMillis(app) / 60000 + " мин."
-            : last.safeLine() + " · профиль: " + idleMillis(app) / 60000 + " мин.";
+        String retention = " · удержание: " + idleMillis() / 1000 + " с";
+        return (last == null ? "Распознаваний GigaAM ещё не было" : last.safeLine()) + retention;
     }
     @Override public void onTrimMemory(int level) {
-        if (level == TRIM_MEMORY_UI_HIDDEN) session.release("background", false);
-        else if (level >= TRIM_MEMORY_RUNNING_LOW) session.release("memory_pressure", true);
+        if (level == TRIM_MEMORY_UI_HIDDEN) resources.visibility(false);
+        else if (level == TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_MODERATE)
+            session.release("memory_pressure", false);
     }
-    @Override public void onLowMemory() { session.release("low_memory", true); }
+    @Override public void onLowMemory() { session.release("low_memory", false); }
     @Override public void onConfigurationChanged(Configuration configuration) {}
 }

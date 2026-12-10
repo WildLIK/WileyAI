@@ -20,7 +20,7 @@ def media_probe(tmp_path_factory):
     assert result.returncode==0,result.stdout+result.stderr
     return java,classes
 
-@pytest.mark.parametrize("scenario",["transport","routing","search","seek","reject","conversation","wake-conversation"])
+@pytest.mark.parametrize("scenario",["transport","routing","universal","search","seek","reject","conversation","wake-conversation"])
 def test_media_and_conversation(media_probe,scenario):
     java,classes=media_probe
     result=subprocess.run([java,"-cp",str(classes),"MediaCommandsProbe",scenario],capture_output=True,text=True,timeout=10)

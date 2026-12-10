@@ -44,12 +44,16 @@ export function Avatar({
   path,
   signal,
   settings,
+  onPlayback,
 }: {
   path: string;
   signal: AvatarSignal;
   settings: Settings;
+  onPlayback?: (source: string) => void;
 }) {
   const host = useRef<HTMLDivElement>(null);
+  const reportPlayback = useRef(onPlayback);
+  reportPlayback.current = onPlayback;
   const [zoom, setZoom] = useState(readZoom);
   const [error, setError] = useState("");
   const [showStats, setShowStats] = useState(false);
@@ -277,10 +281,16 @@ export function Avatar({
      * Captions, the music line, the head hit region and the data-* hooks read
      * by the desktop tests change slowly; refresh them at ~10 Hz, not per frame.
      */
+    let playbackSource = "";
     const probe = (milliseconds: number) => {
       probed = milliseconds;
       const { signal, settings, demo } = config.current;
       const value = music.value;
+      const activeSource = !demo && !value.error && value.active ? value.source : "";
+      if (reportPlayback.current && playbackSource !== activeSource) {
+        playbackSource = activeSource;
+        reportPlayback.current(activeSource);
+      }
       const status = demo
         ? "Ручной тест · «Авто» включает реакции на музыку"
         : settings.avatar_motion === false
@@ -672,6 +682,7 @@ export function Avatar({
       stopLoop();
       watchPointer(false);
       music.setEnabled(false);
+      reportPlayback.current?.("");
       refresh.current = () => {};
       observer.disconnect();
       intersection.disconnect();

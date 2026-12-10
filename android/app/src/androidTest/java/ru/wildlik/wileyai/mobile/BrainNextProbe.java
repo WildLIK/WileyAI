@@ -150,8 +150,9 @@ final class BrainNextProbe {
             }finally{runner.runOnMainSync(cancelling::close);}
 
             // No live account is accessed. Disable networking at the fixture boundary.
-            settings.saveCloud(new JSONObject().put("endpoint","https://example.invalid/v1/chat/completions").put("model","fixture").put("key",""));
-            prefs.edit().putBoolean("cloud_enabled",true).putBoolean("brain_auto_route",true).apply();
+            var direct=settings.saveCloudProfile(null,"Fixture Direct API","https://example.invalid/v1/chat/completions","fixture","",true);
+            settings.enableCloudProfile(direct);
+            prefs.edit().putBoolean("brain_auto_route",true).apply();
             Fake external=new Fake(BrainProvider.Kind.DIRECT_CLOUD,false,(count,cancel)->new BrainProvider.Completion("Сложный ответ",List.of()));
             require(models.automatic()&&models.selected()==BrainProvider.Kind.DIRECT_CLOUD&&!models.binding().isEmpty(),
                 "Isolated profile loaded: "+models.selected());

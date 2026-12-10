@@ -9,7 +9,7 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-test("memory: review, source, replacement, context, forgetting, cross-window updates and persistence", async () => {
+test("memory: review, source, private context, archive, revision history and forgetting", async ({}, testInfo) => {
   // Only the model transport is replaced; extraction, SQLite, API and UI are real.
   const prompts: { messages: { role: string; content: string }[] }[] = [];
   const model = createServer(async (req, res) => {
@@ -84,7 +84,9 @@ test("memory: review, source, replacement, context, forgetting, cross-window upd
     await expect(chat.locator(".memory-suggestion")).toHaveCount(1);
     await expect(memory.locator(".memory-suggestion")).toHaveCount(1);
     await expect(memory.locator(".memory-entry")).toHaveCount(0);
-    expect(prompts[0].messages[0].content).toContain("\n[]");
+    expect(prompts[0].messages[0].content).not.toContain(
+      "Я предпочитаю короткие ответы",
+    );
     await chat.getByText("Исходная реплика", { exact: true }).click();
     await expect(chat.locator(".memory-suggestion blockquote")).toHaveText(
       "Я предпочитаю короткие ответы",
@@ -99,25 +101,35 @@ test("memory: review, source, replacement, context, forgetting, cross-window upd
     );
     await expect(chat.locator(".memory-suggestion")).toHaveCount(0);
     await send(chat, "Как мне объяснять задачи?");
-    expect(prompts.at(-1)!.messages[0].content).toContain(
+    expect(JSON.stringify(prompts.at(-1))).not.toContain(
       "короткие ответы с примерами",
     );
-    await chat.locator(".memory-context summary").last().click();
-    await expect(chat.locator(".memory-context li")).toHaveText(
-      "Я предпочитаю короткие ответы с примерами",
-    );
+    await expect(chat.locator(".memory-context")).toHaveCount(0);
     await memory
       .getByRole("button", { name: "Закрепить", exact: true })
       .click();
     await expect(memory.locator(".memory-entry")).toContainText("Закреплено");
-    // Pinning must not erase the explanation of an earlier answer.
-    await expect(chat.locator(".memory-context")).toHaveCount(1);
+    await memory.getByLabel("Раздел памяти").selectOption("pinned");
+    await expect(memory.locator(".memory-entry")).toHaveCount(1);
+    await memory.getByLabel("Раздел памяти").selectOption("active");
     await memory.getByRole("button", { name: "Изменить", exact: true }).click();
     await memory
       .getByLabel("Текст записи памяти")
       .fill("Я предпочитаю короткие ответы с кодом");
     await memory.getByRole("button", { name: "Сохранить запись" }).click();
-    await expect(chat.locator(".memory-context")).toHaveCount(0);
+    await memory.getByText("История изменений", { exact: true }).click();
+    await expect(memory.locator(".memory-revisions")).toContainText(
+      "короткие ответы с примерами",
+    );
+    await memory.getByRole("button", { name: "В архив", exact: true }).click();
+    await expect(memory.locator(".memory-entry")).toHaveCount(0);
+    await memory.getByLabel("Раздел памяти").selectOption("archived");
+    await expect(memory.locator(".memory-entry")).toContainText(
+      "короткие ответы с кодом",
+    );
+    await memory.getByRole("button", { name: "Вернуть в активные" }).click();
+    await expect(memory.locator(".memory-entry")).toHaveCount(0);
+    await memory.getByLabel("Раздел памяти").selectOption("active");
     await memory.getByLabel("Поиск по памяти").fill("кодом");
     await expect(memory.locator(".memory-entry")).toHaveCount(1);
     await memory.getByLabel("Поиск по памяти").fill("несуществующее");
@@ -126,27 +138,46 @@ test("memory: review, source, replacement, context, forgetting, cross-window upd
     await send(chat, "Я предпочитаю подробные ответы");
     await expect(chat.locator(".memory-suggestion")).toHaveCount(1);
     await chat
-      .getByLabel("Заменить запись памяти")
-      .selectOption({
-        label: "Заменить: Я предпочитаю короткие ответы с кодом",
-      });
+      .getByLabel("Текст предложения памяти")
+      .fill("Я предпочитаю подробные ответы с контрольной схемой Р09");
+    await chat.getByLabel("Заменить запись памяти").selectOption({
+      label: "Заменить: Я предпочитаю короткие ответы с кодом",
+    });
     await chat.getByRole("button", { name: "Принять и заменить" }).click();
     await expect(memory.locator(".memory-entry")).toHaveCount(1);
     await expect(memory.locator(".memory-entry")).toContainText(
       "подробные ответы",
     );
     await expect(memory.locator(".memory-entry")).toContainText("Закреплено");
-    await send(chat, "Какие предпочтения у меня сохранены?");
-    expect(prompts.at(-1)!.messages[0].content).toContain("подробные ответы");
-    expect(prompts.at(-1)!.messages[0].content).not.toContain(
+    const requestCount = prompts.length;
+    await send(chat, "Объясни принцип инерции на одном примере.");
+    expect(prompts).toHaveLength(requestCount + 1);
+    expect(JSON.stringify(prompts.at(-1))).not.toContain(
+      "контрольной схемой Р09",
+    );
+    expect(JSON.stringify(prompts.at(-1))).not.toContain(
       "короткие ответы с кодом",
     );
-    await expect(chat.locator(".memory-context")).toHaveCount(1);
+    await expect(chat.locator(".memory-context")).toHaveCount(0);
     await memory
       .getByRole("button", {
-        name: "Удалить запись Я предпочитаю подробные ответы",
+        name: "Удалить запись Я предпочитаю подробные ответы с контрольной схемой Р09",
       })
       .click();
+    await memory
+      .getByRole("group", { name: "Подтверждение удаления" })
+      .getByRole("button", { name: "Отмена" })
+      .click();
+    await expect(memory.locator(".memory-entry")).toHaveCount(1);
+    await memory
+      .getByRole("button", {
+        name: "Удалить запись Я предпочитаю подробные ответы с контрольной схемой Р09",
+      })
+      .click();
+    await memory
+      .getByRole("button", { name: "Удалить запись и её редакции" })
+      .click();
+    await expect(memory.locator(".memory-entry")).toHaveCount(0);
     await expect(chat.locator(".memory-context")).toHaveCount(0);
     await send(chat, "Мне удобнее примеры на Python");
     await expect(chat.locator(".memory-suggestion")).toHaveCount(1);
@@ -157,7 +188,7 @@ test("memory: review, source, replacement, context, forgetting, cross-window upd
     await send(chat, "Мой проект называется Альтаир");
     await expect(chat.locator(".memory-suggestion")).toHaveCount(1);
     await chat.screenshot({
-      path: "local/screenshots/memory-chat.png",
+      path: testInfo.outputPath("memory-chat.png"),
       fullPage: true,
     });
     expect(errors).toEqual([]);
@@ -181,7 +212,7 @@ test("memory: review, source, replacement, context, forgetting, cross-window upd
       "Мой проект называется Альтаир",
     );
     await page.screenshot({
-      path: "local/screenshots/memory.png",
+      path: testInfo.outputPath("memory.png"),
       fullPage: true,
     });
   } finally {

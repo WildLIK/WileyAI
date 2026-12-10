@@ -44,7 +44,7 @@ def device_id(device, ole):
 
 
 @contextmanager
-def endpoint():
+def endpoint(flow=0):
     if os.name != "nt":
         raise ValueError("Управление звуком доступно в Windows")
     ole = c.WinDLL("ole32")
@@ -64,17 +64,17 @@ def endpoint():
         clsid = GUID.parse("BCDE0395-E52F-467C-8E3D-C4579291692E")
         iid = GUID.parse("A95664D2-9614-4F35-A746-DE8DB63617E6")
         check(ole.CoCreateInstance(c.byref(clsid), None, 23, c.byref(iid), c.byref(enumerator)))
-        invoke(enumerator, 4, [c.c_int, c.c_int, c.POINTER(c.c_void_p)], 0, 1, c.byref(device))
+        invoke(enumerator, 4, [c.c_int, c.c_int, c.POINTER(c.c_void_p)], flow, 1, c.byref(device))
         iid = GUID.parse("5CDF2C82-841E-4546-9722-0CF74078229A")
         invoke(device, 3, [c.POINTER(GUID), c.c_uint32, c.c_void_p, c.POINTER(c.c_void_p)], c.byref(iid), 23, None, c.byref(volume))
         def current_default():
             current = c.c_void_p()
             try:
-                invoke(enumerator, 4, [c.c_int, c.c_int, c.POINTER(c.c_void_p)], 0, 1, c.byref(current))
+                invoke(enumerator, 4, [c.c_int, c.c_int, c.POINTER(c.c_void_p)], flow, 1, c.byref(current))
                 return device_id(current, ole)
             finally:
                 if current: release(current)
-        yield Endpoint(volume, device_id(device, ole), current_default)
+        yield Endpoint(volume, device_id(device, ole), current_default, "capture" if flow == 1 else "render")
     finally:
         # Release returns ULONG, not HRESULT. Release all acquired references even
         # when device discovery or activation failed part way through.
@@ -86,9 +86,10 @@ def endpoint():
 
 
 class Endpoint:
-    def __init__(self, pointer, identity=None, current_default=None):
+    def __init__(self, pointer, identity=None, current_default=None, flow="render"):
         self.pointer = pointer
         self.identity, self.current_default = identity, current_default
+        self.flow = flow
 
     def read(self):
         level, muted = c.c_float(), c.c_int32()
@@ -96,7 +97,7 @@ class Endpoint:
         invoke(self.pointer, 15, [c.POINTER(c.c_int32)], c.byref(muted))
         result = {"volume": max(0, min(100, round(level.value * 100))), "muted": bool(muted.value)}
         if self.identity is not None:
-            result.update(endpoint=self.identity, endpoint_role="multimedia", endpoint_flow="render", default_endpoint=self.current_default())
+            result.update(endpoint=self.identity, endpoint_role="multimedia", endpoint_flow=self.flow, default_endpoint=self.current_default())
         return result
 
     def set_volume(self, value):

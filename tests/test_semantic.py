@@ -17,6 +17,9 @@ def setup(tmp_path, monkeypatch):
     calls = []
     real = httpx.AsyncClient
     weights = ["weights-1"]
+    async def verified_local(settings, root):
+        return True
+    monkeypatch.setattr("core.semantic.verified_local", verified_local)
     def handler(req):
         calls.append(req)
         if req.url.path == "/api/tags":
@@ -97,7 +100,35 @@ def test_source_changed_during_query_is_not_returned(tmp_path, monkeypatch):
         monkeypatch.setattr(index, "embed", changed)
         found, _ = await index.search(store, "машина", "memory")
         assert found == []
+        with index.db() as db:
+            assert db.execute("SELECT count(*) FROM vectors").fetchone()[0] == 0
     asyncio.run(scenario())
+
+
+def test_unverified_loopback_never_receives_sensitive_payload(tmp_path, monkeypatch):
+    store, index, calls, _ = setup(tmp_path, monkeypatch)
+    store.add_memory("Конфиденциальная тестовая метка")
+    async def unverified(settings, root):
+        return False
+    monkeypatch.setattr("core.semantic.verified_local", unverified)
+    asyncio.run(index.rebuild(store))
+    assert index.job["state"] == "error"
+    assert [request.url.path for request in calls] == ["/api/tags"]
+
+
+def test_in_flight_vector_cannot_return_after_forget(tmp_path, monkeypatch):
+    store, index, _, _ = setup(tmp_path, monkeypatch)
+    saved = store.add_memory("Мой автомобиль красный")
+    original = index.embed
+    async def forget_before_index_write(settings, texts):
+        result = await original(settings, texts)
+        store.remove_memory(saved["id"])
+        return result
+    monkeypatch.setattr(index, "embed", forget_before_index_write)
+    asyncio.run(index.rebuild(store))
+    assert index.job["state"] == "done"
+    with index.db() as db:
+        assert db.execute("SELECT count(*) FROM vectors").fetchone()[0] == 0
 
 
 def test_cache_is_compact_and_bounded_without_evicting_current_sources(tmp_path, monkeypatch):

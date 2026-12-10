@@ -5,7 +5,6 @@ import android.app.usage.*;
 import android.content.*;
 import android.content.pm.*;
 import android.media.*;
-import android.media.session.*;
 import android.net.*;
 import android.os.*;
 import android.provider.*;
@@ -41,7 +40,10 @@ final class AndroidToolExecutor {
             if(name.startsWith("media_")){String target=(String)args.getOrDefault("target","active");
                 if(name.equals("media_search")){MediaNavigation.execute(context,new PhoneCommands.Action("media_search",(String)args.get("query"),target),intent->{if(!host.active())throw new IllegalStateException();host.launch(intent);},text->done.accept(result(call,"requested",text,Map.of("playback_verified",false))));return;}
                 String verb=name.equals("media_get_state")?"status":name.substring(6);String role=target.equals("active")?"":target;
-                MediaSnapshot before=mediaSnapshot(role);PlayerControl.execute(context,new PhoneCommands.Action("media",verb,role),text->{boolean verified=mediaConfirmed(role,verb,before);done.accept(result(call,verified?"verified":"unconfirmed",text,Map.of("state_verified",verified)));});return;
+                PlayerControl.execute(context,new PhoneCommands.Action("media",verb,role),"",host::launch,host::active,new PhoneActionReply(){
+                    @Override public void result(String text,String spoken){done.accept(AndroidToolExecutor.result(call,"unconfirmed",text,Map.of("state_verified",false)));}
+                    @Override public void confirmed(String text,String spoken){done.accept(AndroidToolExecutor.result(call,"verified",text,Map.of("state_verified",true)));}
+                });return;
             }
             if(name.equals("get_battery_status")){int percent=((BatteryManager)context.getSystemService(Context.BATTERY_SERVICE)).getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);if(percent<0||percent>100)throw new IllegalStateException();done.accept(result(call,"verified","Заряд батареи: "+percent+"%.",Map.of("percent",percent)));return;}
             if(name.equals("get_device_information")){done.accept(result(call,"verified",Build.MANUFACTURER+" "+Build.MODEL+", Android "+Build.VERSION.RELEASE,Map.of("manufacturer",Build.MANUFACTURER,"model",Build.MODEL,"android",Build.VERSION.RELEASE)));return;}
@@ -62,21 +64,4 @@ final class AndroidToolExecutor {
         }catch(Exception error){done.accept(result(call,"failed","Не удалось выполнить этот шаг. Проверьте разрешения, аргументы и доступность приложения.",Map.of()));}
     }
     private static String reminderSummary(List<Map<String,Object>> reminders){List<String> items=new ArrayList<>();for(Map<String,Object> item:reminders){if(items.size()==5)break;items.add(Instant.ofEpochMilli((Long)item.get("due")).atZone(ZoneId.systemDefault()).format(java.time.format.DateTimeFormatter.ofPattern("dd.MM HH:mm"))+": "+item.get("text"));}return String.join("; ",items)+(reminders.size()>5?". Остальные — в разделе «Мои заметки и напоминания».":".");}
-    private record MediaSnapshot(MediaSession.Token token,String identity,int state,long position){}
-    private MediaSnapshot mediaSnapshot(String target){try{
-        List<MediaController> sessions=new ArrayList<>(PlayerControl.sessions(context));
-        if(!target.isEmpty()){String pkg=PlayerTargets.packageName(context,target);sessions.removeIf(item->!item.getPackageName().equals(pkg));}
-        List<MediaController> playing=new ArrayList<>();for(MediaController item:sessions)if(item.getPlaybackState()!=null&&item.getPlaybackState().getState()==PlaybackState.STATE_PLAYING)playing.add(item);if(!playing.isEmpty())sessions=playing;
-        Set<String> packages=new HashSet<>();for(MediaController item:sessions)packages.add(item.getPackageName());if(sessions.isEmpty()||packages.size()!=1)return null;
-        MediaController controller=sessions.get(0);PlaybackState state=controller.getPlaybackState();if(state==null)return null;MediaMetadata metadata=controller.getMetadata();String id=metadata==null?"":metadata.getString(MediaMetadata.METADATA_KEY_MEDIA_ID);
-        if(id==null||id.isEmpty()){String title=metadata==null?null:metadata.getString(MediaMetadata.METADATA_KEY_TITLE),artist=metadata==null?null:metadata.getString(MediaMetadata.METADATA_KEY_ARTIST);id=title==null||title.isEmpty()?"":title+"|"+(artist==null?"":artist);}
-        return new MediaSnapshot(controller.getSessionToken(),id,state.getState(),state.getPosition());
-    }catch(RuntimeException error){return null;}}
-    private boolean mediaConfirmed(String target,String verb,MediaSnapshot before){MediaSnapshot after=mediaSnapshot(target);if(after==null)return false;
-        if(verb.equals("status"))return true;if(verb.equals("play"))return after.state()==PlaybackState.STATE_PLAYING;if(verb.equals("pause"))return after.state()==PlaybackState.STATE_PAUSED;
-        if(before==null||!before.token().equals(after.token()))return false;boolean changed=!after.identity().isEmpty()&&!after.identity().equals(before.identity());
-        boolean restarted=verb.equals("previous")&&!after.identity().isEmpty()&&after.identity().equals(before.identity())&&before.position()>3000&&after.position()>=0&&after.position()<=1500&&(after.state()==PlaybackState.STATE_PLAYING||after.state()==PlaybackState.STATE_PAUSED);
-        return (verb.equals("next")||verb.equals("previous"))&&(changed||restarted);
-    }
-
 }

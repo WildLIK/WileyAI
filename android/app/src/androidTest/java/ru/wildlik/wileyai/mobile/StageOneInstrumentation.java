@@ -1,6 +1,7 @@
 package ru.wildlik.wileyai.mobile;
 
 import android.app.Activity;
+import android.app.Application;
 import android.app.Instrumentation;
 import android.content.Context;
 import android.content.Intent;
@@ -14,6 +15,7 @@ import android.text.style.TypefaceSpan;
 public final class StageOneInstrumentation extends Instrumentation {
     private static final String DATABASE = "stage-one-instrumentation.db";
     private int current;
+    private int skipped;
     private boolean speechProbe;
     private boolean iteration;
     private boolean setupApps;
@@ -35,6 +37,40 @@ public final class StageOneInstrumentation extends Instrumentation {
         if (failure.get() != null) throw new AssertionError("Ошибка проверки на UI-потоке", failure.get());
     }
     private static void check(boolean value) { if (!value) throw new AssertionError("Проверка не прошла"); }
+    private void checkIsolatedVisLifecycle(Context context) throws Exception {
+        check(context.getPackageName().equals("ru.wildlik.wileyai.mobile.visqa"));
+        check(!WileyVoiceService.selected(context));
+        boolean desiredBefore = HandsFreeService.desired(context);
+        Application app = (Application) context.getApplicationContext();
+        Activity initial = startActivitySync(new Intent(context, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        var recreated = new java.util.concurrent.CountDownLatch(1);
+        var replacement = new java.util.concurrent.atomic.AtomicReference<Activity>();
+        var callbacks = new Application.ActivityLifecycleCallbacks() {
+            public void onActivityCreated(Activity activity, Bundle state) {
+                if (activity != initial && activity instanceof MainActivity) replacement.set(activity);
+            }
+            public void onActivityResumed(Activity activity) { if (replacement.get() == activity) recreated.countDown(); }
+            public void onActivityStarted(Activity activity) {}
+            public void onActivityPaused(Activity activity) {}
+            public void onActivityStopped(Activity activity) {}
+            public void onActivitySaveInstanceState(Activity activity, Bundle state) {}
+            public void onActivityDestroyed(Activity activity) {}
+        };
+        app.registerActivityLifecycleCallbacks(callbacks);
+        try {
+            onMain(initial::recreate);
+            check(recreated.await(15, java.util.concurrent.TimeUnit.SECONDS));
+            check(initial.isDestroyed());
+            check(HandsFreeService.desired(context) == desiredBefore);
+            check(!WileyVoiceService.ready() && !WileyVoiceService.binderProvided());
+            check(!HandsFreeService.foreground() && !VoiceTelemetry.snapshot().wakeCaptureActive());
+            Thread.sleep(3500); // Give the host time to sample the production binding during this test.
+        } finally {
+            app.unregisterActivityLifecycleCallbacks(callbacks);
+            Activity active = replacement.get();
+            onMain(active == null ? initial::finish : active::finish);
+        }
+    }
     private static boolean hasText(android.view.View view, String text) {
         if (view instanceof android.widget.TextView && ((android.widget.TextView)view).getText().toString().equals(text)) return true;
         if (view instanceof android.view.ViewGroup) {
@@ -65,6 +101,16 @@ public final class StageOneInstrumentation extends Instrumentation {
                 finish(Activity.RESULT_OK, result);
                 return;
             }
+            if (only.equals("memoryR09")) {
+                test(only, () -> result.putString("memory_r09", MemoryRepositoryProbe.run(context)));
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
+            if (only.equals("memoryPeerR09")) {
+                test(only, () -> result.putString("memory_peer_r09", MemoryPeerProbe.run(context)));
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
             if (only.equals("releaseUpgradeSeed") || only.equals("releaseUpgradeVerify")) {
                 test(only, () -> result.putString("upgrade_probe", ReleaseUpgradeProbe.run(context, only.equals("releaseUpgradeSeed"))));
                 finish(Activity.RESULT_OK, result);
@@ -88,6 +134,9 @@ public final class StageOneInstrumentation extends Instrumentation {
             if(only.equals("c8Lifecycle"))test("c8Lifecycle",()->result.putString("c8_lifecycle",LocalLlmLifecycleProbe.run(context)));
             if(only.equals("c8Extended"))test("c8Extended",()->LocalLlmExtendedProbe.run(context));
             if(only.equals("c9SyntheticModel"))test("c9SyntheticModel",()->C9SyntheticModelProbe.run(context));
+            if (only.equals("visLifecycle")) test("visLifecycle", () -> checkIsolatedVisLifecycle(context));
+            if (only.equals("resourceModel")) test("resourceModel",
+                () -> result.putString("resource_model", ResourceModelProbe.run(context)));
             if(only.equals("ttsDiagnostic"))test("ttsDiagnostic",()->TtsDiagnosticProbe.run(this,context,false));
             if(only.equals("wakeAudioB5"))test("wakeAudioB5",()->WakeAudioProbe.run(context,getContext(),result));
             if(only.equals("wakePcmHandoff"))test("wakePcmHandoff",()->{
@@ -112,6 +161,9 @@ public final class StageOneInstrumentation extends Instrumentation {
             if(only.equals("musicBrowserReadOnly"))test("musicBrowserReadOnly",()->MusicBrowserProbe.run(this,context));
             if(only.equals("musicBrowserPlay"))test("musicBrowserPlay",()->MusicBrowserProbe.run(this,context,true));
             if(only.equals("mediaColdWatchdog"))test("mediaColdWatchdog",()->MediaProbe.coldCoordinatorLostCallback(this,context));
+            if(only.equals("universalMedia"))test("universalMedia",()->MediaProbe.universal(this,context));
+            if(only.equals("universalMediaDenied"))test("universalMediaDenied",()->MediaProbe.universalDenied(this,context));
+            if(only.equals("universalMediaColdLaunch"))test("universalMediaColdLaunch",()->MediaProbe.coldCoordinator(this,context,true));
             if(only.equals("mediaColdCatalog"))test("mediaColdCatalog",()->MediaProbe.coldCatalog(this,context));
             if(only.equals("mediaScreenOffCold"))test("mediaScreenOffCold",()->RealMediaSpeechProbe.screenOffCold(this,context));
             if(only.equals("ttsSystemDiagnostic"))test("ttsSystemDiagnostic",()->TtsDiagnosticProbe.run(this,context,true));
@@ -119,6 +171,23 @@ public final class StageOneInstrumentation extends Instrumentation {
             if(only.equals("brainLoop"))test("brainLoop",()->result.putString("brain_loop",BrainProbe.loop(this,context)));
             if(only.equals("brainNative"))test("brainNative",()->result.putString("brain_native",BrainProbe.nativeFixture(this,context)));
             if(only.equals("brainConversation"))test("brainConversation",()->result.putString("brain_conversation",BrainProbe.conversation(this,context)));
+            if(only.equals("providerResilience"))test("providerResilience",()->{
+                var quota=ProviderStatus.http(429,"2","{\"error\":{\"code\":\"insufficient_quota\"}}");
+                check(quota.code==ProviderStatus.Code.QUOTA && ProviderStatus.resumeDelay(quota,1)<0);
+                check(ProviderStatus.resumeDelay(ProviderStatus.http(503,"1",""),1)==1000);
+                check(ProviderStatus.resumeDelay(ProviderStatus.http(401,"1",""),1)<0);
+                String name="provider-r07-"+java.util.UUID.randomUUID()+".db";
+                try(LocalChatRepository repository=new LocalChatRepository(context,name)){
+                    String chat=repository.submit("","Нейтральная проверка");
+                    check(repository.recover(chat,"run-fixture","Первая часть",false));
+                    check(repository.messages(chat).size()==2);
+                    check(repository.recover(chat,"run-fixture","Полный ответ",true));
+                    check(repository.recover(chat,"run-fixture","Опоздавшее событие",true));
+                    var messages=repository.messages(chat);
+                    check(messages.size()==2 && messages.get(1).content().equals("Полный ответ"));
+                }finally{context.deleteDatabase(name);}
+                result.putString("provider_resilience","classified_http,retry_after,partial_replaced_in_place,terminal_deduplicated");
+            });
             if(only.equals("brainNext"))test("brainNext",()->result.putString("brain_next",BrainNextProbe.run(this,context)));
             if(only.equals("voicePerformance"))test("voicePerformance",()->result.putString("voice_performance",VoicePerformanceProbe.run(this,context)));
             if(only.equals("wakeReliability"))test("wakeReliability",()->result.putString("wake_reliability",WakeReliabilityProbe.run(this,context)));
@@ -156,11 +225,11 @@ public final class StageOneInstrumentation extends Instrumentation {
                 }
             });
             test("unknownVersionDoesNotDeleteData", () -> {
-                try (LocalChatRepository repository = new LocalChatRepository(context, DATABASE)) { repository.getWritableDatabase().setVersion(3); }
+                try (LocalChatRepository repository = new LocalChatRepository(context, DATABASE)) { repository.getWritableDatabase().setVersion(LocalChatRepository.SCHEMA_VERSION+1); }
                 boolean rejected = false;
                 try (LocalChatRepository repository = new LocalChatRepository(context, DATABASE)) { repository.chats(); } catch (SQLiteException expected) { rejected = true; }
                 check(rejected);
-                try (SQLiteDatabase db = SQLiteDatabase.openDatabase(context.getDatabasePath(DATABASE).getPath(), null, SQLiteDatabase.OPEN_READWRITE)) { db.setVersion(2); }
+                try (SQLiteDatabase db = SQLiteDatabase.openDatabase(context.getDatabasePath(DATABASE).getPath(), null, SQLiteDatabase.OPEN_READWRITE)) { db.setVersion(LocalChatRepository.SCHEMA_VERSION); }
                 try (LocalChatRepository repository = new LocalChatRepository(context, DATABASE)) { check(repository.chats().size() == 1); }
             });
             test("pairingValidationAndPrivateAddresses", () -> {
@@ -201,9 +270,11 @@ public final class StageOneInstrumentation extends Instrumentation {
             test("mainScreenStartsWithoutPairingGate", () -> {
                 Activity activity = startActivitySync(new Intent(context, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
                 onMain(() -> {
-                    check(hasText(activity.getWindow().getDecorView(), "Телефон · без разговорной модели  ▾") || hasText(activity.getWindow().getDecorView(), "Телефон · Qwen3 0.6B  ▾"));
-                    check(hasText(activity.getWindow().getDecorView(), "Чаты"));
-                    check(!hasText(activity.getWindow().getDecorView(), "Подключить")); activity.finish();
+                    android.view.View decor = activity.getWindow().getDecorView();
+                    check(hasText(decor, "Телефон ▾"));
+                    check(hasText(decor, "История"));
+                    check(find(decor, "Отправить сообщение") != null);
+                    check(!hasText(decor, "Подключить")); activity.finish();
                 });
             });
             test("dialogsFollowAllFourPalettes", () -> {
@@ -220,9 +291,13 @@ public final class StageOneInstrumentation extends Instrumentation {
                             check(colors.getColor(0, 0) == ui.theme.text); colors.recycle();
                             android.graphics.drawable.GradientDrawable background = (android.graphics.drawable.GradientDrawable)dialog.getWindow().getDecorView().getBackground();
                             check(background.getCornerRadius() > 0);
+                            check(java.util.Arrays.equals(background.getColors(), new int[]{ui.theme.mid, ui.theme.low}));
                             android.widget.TextView row = (android.widget.TextView)dialog.getListView().getAdapter().getView(0, null, dialog.getListView());
                             check(row.getCurrentTextColor() == ui.theme.text); check(row.getMaxLines() > 1);
-                            check(dialog.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).getCurrentTextColor() == ui.theme.accentText);
+                            android.widget.Button cancel = dialog.getButton(android.content.DialogInterface.BUTTON_NEGATIVE);
+                            check(cancel.getCurrentTextColor() == ui.theme.text);
+                            cancel.setEnabled(false);
+                            check(cancel.getCurrentTextColor() == ui.theme.muted);
                             dialog.dismiss();
                         });
                     }
@@ -232,20 +307,33 @@ public final class StageOneInstrumentation extends Instrumentation {
             test("componentNavigationAndInlineCommand", () -> {
                 Activity activity = startActivitySync(new Intent(context, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
                 onMain(() -> {
-                    click(activity, "Компоненты");
-                    for (String text : new String[]{"Распознавание речи", "Озвучка ответов", "Команды телефона", "Облачные чаты", "Использование ПК"}) check(hasText(activity.getWindow().getDecorView(), text));
+                    click(activity, "Настройки");
+                    for (String text : new String[]{"Распознавание речи", "Озвучка", "Мозг", "Устройства и подключения", "Центр загрузок", "Дополнительно"}) check(hasText(activity.getWindow().getDecorView(), text));
                     click(activity, "Распознавание речи"); check(hasText(activity.getWindow().getDecorView(), "Скачивать только по Wi-Fi"));
-                    click(activity, "Назад"); click(activity, "Команды телефона"); click(activity, "Текущая громкость");
+                    activity.onBackPressed(); click(activity, "Дополнительно"); click(activity, "Проверка команд"); click(activity, "Текущая громкость");
                     android.media.AudioManager audio = (android.media.AudioManager)context.getSystemService(Context.AUDIO_SERVICE);
                     int maximum = audio.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC), actual = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC);
                     String percentage=(maximum == 0 ? 0 : Math.round(actual * 100f / maximum))+"%";
                     String expected=android.os.Build.MANUFACTURER.equalsIgnoreCase("samsung")&&maximum==15?"Громкость музыки на телефоне: около "+actual*10+" из 150 по шкале Samsung ("+percentage+" максимума).":"Громкость музыки на телефоне: "+percentage+".";
                     check(hasText(activity.getWindow().getDecorView(),expected));
                     check(hasText(activity.getWindow().getDecorView(), "Выполнить команду"));check(!hasText(activity.getWindow().getDecorView(),"Приложения и названия для голоса"));
-                    click(activity,"Мои приложения");check(hasText(activity.getWindow().getDecorView(),"Приложения и названия для голоса"));activity.finish();
+                    click(activity,"Моё"); click(activity,"Любимые приложения");
+                    android.view.View favorites = activity.getWindow().getDecorView();
+                    for (String label : new String[]{"Любимые приложения", "Все приложения", "Избранное", "Запомненные голосовые названия"}) {
+                        check(hasText(favorites, label));
+                    }
+                    activity.finish();
                 });
             });
             test("offlineVoicesExposeActualEngineMetadata", () -> {
+                if (context.getPackageManager().queryIntentServices(new Intent(android.speech.tts.TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE), 0).isEmpty()) {
+                    skipped++;
+                    Bundle unavailable = new Bundle();
+                    unavailable.putString("offline_tts", "SKIPPED: no Android TTS service in this image");
+                    sendStatus(0, unavailable);
+                    result.putString("offline_tts", unavailable.getString("offline_tts"));
+                    return;
+                }
                 android.content.SharedPreferences preferences = context.getSharedPreferences("stage-one-voices-test", Context.MODE_PRIVATE);
                 LocalVoice[] voice = new LocalVoice[1]; java.util.concurrent.CountDownLatch initialized = new java.util.concurrent.CountDownLatch(1);
                 java.util.concurrent.atomic.AtomicReference<String> failure = new java.util.concurrent.atomic.AtomicReference<>();
@@ -363,7 +451,7 @@ public final class StageOneInstrumentation extends Instrumentation {
                     }
                 }
             });
-            result.putString("stream", "\nWileyAI Android: " + current + " tests passed\n"); finish(Activity.RESULT_OK, result);
+            result.putString("stream", "\nWileyAI Android: " + (current - skipped) + " tests passed, " + skipped + " skipped\n"); finish(Activity.RESULT_OK, result);
         } catch (Throwable failure) {
             result.putString("shortMsg", failure.toString()); result.putString("stream", "\nFAILED after " + current + " tests: " + failure + "\n"); finish(Activity.RESULT_CANCELED, result);
         } finally { context.deleteDatabase(DATABASE); }

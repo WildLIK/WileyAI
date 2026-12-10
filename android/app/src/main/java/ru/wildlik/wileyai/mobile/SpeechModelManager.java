@@ -75,9 +75,11 @@ final class SpeechModelManager {
         }
     }
     private interface Work { void run() throws Exception; }
+    private volatile boolean downloading;
+    boolean downloading() { return downloading; }
     private void start(boolean resume, Work work) {
         if (busy || closed) return;
-        busy = true; percent = -1; cancelled.set(false); began = android.os.SystemClock.elapsedRealtime(); phase = "Подготовка"; sourceName = ""; detail = "Подготовка…"; changed();
+        downloading = resume; busy = true; percent = -1; cancelled.set(false); began = android.os.SystemClock.elapsedRealtime(); phase = "Подготовка"; sourceName = ""; detail = "Подготовка…"; changed();
         worker.execute(() -> {
             try {
                 if (closed || cancelled.get()) throw new InterruptedIOException();
@@ -90,7 +92,7 @@ final class SpeechModelManager {
             } catch (OutOfMemoryError error) { detail = "Не хватает оперативной памяти для речевой модели. Прежний комплект сохранён."; saveDiagnostic("error", error); }
             catch (LinkageError error) { detail = "Нативный движок не запустился на этом устройстве. Прежний комплект сохранён."; saveDiagnostic("error", error); }
             catch (Exception error) { detail = cancelled.get() ? "Остановлено. Загрузку можно продолжить; прежний комплект сохранён." : describe(error); saveDiagnostic(cancelled.get() ? "stopped" : "error", error); }
-            finally { connection = null; busy = false; percent = -1; changed(); }
+            finally { connection = null; downloading = false; busy = false; percent = -1; changed(); }
         });
     }
     private static String describe(Exception error) {

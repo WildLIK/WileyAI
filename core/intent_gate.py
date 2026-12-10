@@ -204,7 +204,7 @@ async def route(settings, text, tools, check, *, read_status=None, prior=None, c
     result = Result("ambiguous", "invalid_decision", called=True, model=settings.model)
     try:
         async with asyncio.timeout(TIMEOUT):
-            raw = await providers.structured(settings.model_copy(update={"temperature":0}), [{"role":"system","content":prompt},{"role":"user","content":text}], schema, max_chars=1800, max_tokens=192, diagnostics=timing)
+            raw = await providers.structured(settings.model_copy(update={"temperature":0}), [{"role":"system","content":prompt},{"role":"user","content":text}], schema, max_chars=1800, max_tokens=192, diagnostics=timing, private_context_root=tools.store.root)
         inference_ms = (time.perf_counter()-began)*1000
         await check()
         if time.perf_counter()-began > TIMEOUT: raise TimeoutError

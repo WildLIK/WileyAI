@@ -17,6 +17,7 @@ from .google_calendar_auth import GoogleAuth
 from .mail_drafts import DraftBody, DraftSource, Drafts, address, check_scope
 from .mail_mime import metadata, content
 from . import providers
+from .document_consent import DocumentConsent, RouteChanged
 
 GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 GMAIL_SEND_SCOPE = "https://www.googleapis.com/auth/gmail.send"
@@ -47,6 +48,7 @@ class SuggestBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_updated: str = Field(min_length=1,max_length=100)
     instructions: str = Field(min_length=1,max_length=2000)
+    consent_ticket: str | None = Field(default=None,min_length=16,max_length=100)
     allow_cloud: bool = Field(default=False,strict=True)
 
 
@@ -56,6 +58,7 @@ class Mail:
         self.auth = auth or GoogleAuth(store.root,scopes={GMAIL_SCOPE},service="WileyAI.Gmail",permission_text="чтению писем Gmail")
         self.lock = asyncio.Lock()
         self.tickets = {}
+        self.model_consent = DocumentConsent()
         from .mail_send import Sender
         self.sender = Sender(self)
         from .mail_remote import RemoteDrafts
@@ -73,12 +76,12 @@ class Mail:
             raise ValueError("Подключите Gmail и выберите аккаунт для этого пространства")
         return value
 
-    def status(self,store):
+    def status(self,store, *, verified=False):
         value,binding = self.auth.status(),self.binding(store)
         return {**value,"binding":binding if binding and binding["epoch"] == self.auth.read().get("epoch") else None,
                 "send_enabled":bool({GMAIL_SEND_SCOPE,"https://www.googleapis.com/auth/gmail.compose"} & set(self.auth.read().get("granted_scopes", []))),
                 "drafts_enabled":"https://www.googleapis.com/auth/gmail.compose" in self.auth.read().get("granted_scopes", []),
-                "model":store.settings().model,"model_location":"local" if local_model(store.settings()) else "cloud"}
+                "model":store.settings().model,"model_location":"local" if verified else "cloud"}
 
     async def read(self,path,**params):
         # A fixed path allowlist also applies to internal callers: there is no
@@ -207,16 +210,28 @@ class Mail:
         if len(subject)>300: raise ValueError("Тема исходного письма слишком длинная. Создайте черновик вручную")
         return Drafts(store).save(DraftBody(to_addresses=message["reply_addresses"],subject=subject),source=DraftSource(source_account=binding["account"],source_message_id=item["message_id"],in_reply_to=message["in_reply_to"]))
 
-    async def suggest(self,store,item_id,body):
-        drafts = Drafts(store)
-        item = drafts.get(item_id)
+    def suggestion_input(self, store, item_id, body):
+        item = Drafts(store).get(item_id)
         if item["updated"] != body.expected_updated: raise ValueError("Черновик изменился. Откройте его заново")
         if not body.instructions.strip(): raise ValueError("Опишите, что написать в письме")
+        if len(item["body"]) > 12000: raise ValueError("Для подсказки модели сократите черновик до 12 000 символов")
         settings = store.settings()
-        if not local_model(settings) and not body.allow_cloud:
-            raise ValueError("Сейчас используется внешний сервер модели. Обновите статус почты и проверьте место обработки перед подготовкой текста")
-        if not settings.model: raise ValueError("Сначала выберите модель общения")
-        if len(item["body"])>12000: raise ValueError("Для подсказки модели сократите черновик до 12 000 символов")
+        if not settings.llm_enabled or not settings.model: raise ValueError("Сначала включите и выберите модель общения")
+        if settings.provider == "ollama" and not local_model(settings):
+            raise ValueError("Выбран внешний сервер Ollama. Для писем требуется локальная модель WileyAI или явное HTTPS-подключение.")
+        snapshot = [item["updated"], item["subject"], item["body"], item["source_account"], item["source_message_id"], body.instructions]
+        row = {"id": item_id, "name": "mail-draft", "content": json.dumps(snapshot, ensure_ascii=False)}
+        return item, settings, [row]
+
+    async def suggestion_preview(self, store, item_id, body):
+        _, settings, rows = self.suggestion_input(store, item_id, body)
+        return await self.model_consent.preview(settings, store.conversation_id, rows, store.root)
+
+    async def suggest(self,store,item_id,body):
+        drafts = Drafts(store)
+        item, settings, rows = self.suggestion_input(store, item_id, body)
+        processing = self.model_consent.authorization(
+            body.consent_ticket if body.allow_cloud else None, settings, store.conversation_id, rows, store.settings, store.root)
         binding,source = None,None
         if item["source_message_id"]:
             binding = self.bound(store)
@@ -228,10 +243,13 @@ class Mail:
                     {"role":"user","content":json.dumps({"user_request":body.instructions,"draft_subject":item["subject"],"current_draft":item["body"],"original_message":{"subject":source["subject"],"sender":source["sender"],"text":source_text[:limit]} if source else None},ensure_ascii=False)}]
         try:
             result = ""
-            async with asyncio.timeout(120), aclosing(providers.chat(settings,messages)) as output:
-                async for part in output:
-                    result += part
-                    if len(result)>20000: raise ValueError("Предложение модели слишком длинное")
+            with processing():
+                async with asyncio.timeout(120), aclosing(providers.chat(settings,messages)) as output:
+                    async for part in output:
+                        result += part
+                        if len(result)>20000: raise ValueError("Предложение модели слишком длинное")
+        except RouteChanged as error:
+            raise ValueError(str(error)) from error
         except providers.IncompleteResponse as error:
             raise ValueError("Модель не закончила текст письма. Сократите задачу или увеличьте лимит ответа; черновик не изменён") from error
         except (httpx.HTTPError,TimeoutError) as error:

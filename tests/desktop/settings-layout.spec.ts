@@ -147,6 +147,10 @@ test("settings: focused categories, preserved drafts, keyboard navigation and co
       navigation.getByRole("tab", { name: "Поиск", exact: true }),
     ).toHaveAttribute("aria-selected", "true");
     await page.keyboard.press("End");
+    await expect(page.getByRole("tabpanel", { name: "Загрузки", exact: true })).toBeVisible();
+    await page.keyboard.press("ArrowUp");
+    await expect(page.getByRole("heading", { name: "Хранилище", exact: true })).toBeVisible();
+    await page.keyboard.press("ArrowUp");
     await expect(
       page.getByRole("heading", {
         name: "Резервные копии и перенос",
@@ -169,6 +173,8 @@ test("settings: focused categories, preserved drafts, keyboard navigation and co
         "Поиск",
         "Аватар",
         "Данные и копии",
+        "Хранилище",
+        "Загрузки",
       ]) {
         await choose(name);
         await expect(visible).toHaveCount(1);

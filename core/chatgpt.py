@@ -517,7 +517,7 @@ class ChatGPT:
         if self.callbacks:
             await asyncio.gather(*tuple(self.callbacks), return_exceptions=True)
 
-    async def reply(self, model, messages, schema=None):
+    async def reply(self, model, messages, schema=None, *, request_check=None):
         token = await self.token()
         body = {"model": model, "store": False, "stream": True, "input": []}
         for message in messages:
@@ -532,10 +532,12 @@ class ChatGPT:
             if self.client is not None:
                 yield self.client
             else:
-                async with httpx.AsyncClient(timeout=httpx.Timeout(180, connect=10), trust_env=True, follow_redirects=False) as client:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(180, connect=10), trust_env=request_check is None, follow_redirects=False) as client:
                     yield client
         try:
             async with transport() as client:
+                if request_check is not None:
+                    request_check(token)
                 async with client.stream("POST", RESOURCE + "/responses", headers={"Authorization": "Bearer " + token}, json=body) as response:
                     if response.status_code != 200:
                         raw = bytearray()

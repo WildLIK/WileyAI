@@ -12,7 +12,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /** CPU-only UI facade over the one process-wide model owner. */
 final class LocalLlm {
-    interface Listener { void state(String text); void partial(String text); void done(String text, boolean stopped); void error(String text); void finished(); }
+    interface Listener {
+        default void failure(ProviderStatus.Failure failure) { error(failure.getMessage()); }
+        default void interrupted(String text) { done(text + "\n\n[Частичный ответ сохранён]", false); }
+        default void phase(LiveBarState.Stage stage) {} void state(String text); void partial(String text); void done(String text, boolean stopped); void error(String text); void finished(); }
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AtomicBoolean busy = new AtomicBoolean();
     private final LocalLlmRuntime runtime;
@@ -58,12 +61,26 @@ final class LocalLlm {
         try {
             runtime.profileChanged();
             LocalModelSession.Ticket request=runtime.session.generate(LocalLlmRuntime.model(model),prompt,grammar,
-                cold->post(ticket,()->listener.state(cold?"Загружаю модель телефона…":"Использую загруженную модель телефона…")),
+                cold->post(ticket,()->{
+                    listener.phase(cold ? LiveBarState.Stage.LOADING : LiveBarState.Stage.MODEL);
+                    listener.state(cold?"Загружаю модель телефона…":"Использую загруженную модель телефона…");
+                }),
                 text->post(ticket,()->listener.partial(text)));
             active=request;
             request.result.whenComplete((answer,failure)->{
                 post(ticket,()->{
-                    try{if(failure!=null)listener.error(safeError(failure));else listener.done(answer.text(),answer.stopped()||request.cancelled.get());}
+                    try{
+                        if(failure instanceof LocalModelSession.PartialFailure partial)listener.interrupted(partial.text);
+                        else if(failure!=null)listener.error(safeError(failure));
+                        else if(!request.timeoutPhase.isEmpty()){
+                            if(!answer.text().isBlank())listener.interrupted(answer.text());
+                            else listener.failure(new ProviderStatus.Failure(switch(request.timeoutPhase){
+                                case "first" -> ProviderStatus.Code.FIRST_TIMEOUT;
+                                case "next" -> ProviderStatus.Code.NEXT_TIMEOUT;
+                                default -> ProviderStatus.Code.TOTAL_TIMEOUT;
+                            }));
+                        }else listener.done(answer.text(),answer.stopped()||request.cancelled.get());
+                    }
                     finally{synchronized(LocalLlm.this){if(active==request)active=null;busy.set(false);}listener.finished();}
                 });
             });

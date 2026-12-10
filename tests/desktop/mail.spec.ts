@@ -4,7 +4,8 @@ import {
   _electron as electron,
   type Page,
 } from "@playwright/test";
-import { createServer } from "node:http";
+import { createServer } from "node:https";
+import { modelTls } from "./model-tls";
 import { mkdtemp, readFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -31,7 +32,8 @@ async function api(page: Page, route: string, method = "GET", body?: unknown) {
 
 test("mail: real local drafts, review-only model text, native EML, stale guard and restart", async () => {
   const prompts: unknown[] = [];
-  const server = createServer(async (req, res) => {
+  const tls = await modelTls();
+  const server = createServer(tls.credentials, async (req, res) => {
     if (req.method === "GET") {
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify({ models: [] }));
@@ -41,15 +43,9 @@ test("mail: real local drafts, review-only model text, native EML, stale guard a
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString());
     prompts.push(body);
-    res.setHeader("Content-Type", "application/x-ndjson");
-    res.end(
-      JSON.stringify({
-        message: {
-          content: "Спасибо за предложение. Пришлите, пожалуйста, подробности.",
-        },
-        done: true,
-      }) + "\n",
-    );
+    res.setHeader("Content-Type", "text/event-stream");
+    const delta = {content: "Спасибо за предложение. Пришлите, пожалуйста, подробности."};
+    res.end("data: " + JSON.stringify({choices: [{delta, finish_reason: "stop"}]}) + "\n\n");
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
@@ -60,19 +56,19 @@ test("mail: real local drafts, review-only model text, native EML, stale guard a
   const launch = () =>
     electron.launch({
       args: ["--mute-audio", "."],
-      env: { ...process.env, WILEYAI_TEST: "1", WILEYAI_DATA_DIR: data },
+      env: { ...process.env, ...tls.env, WILEYAI_TEST: "1", WILEYAI_DATA_DIR: data },
     });
   let app = await launch();
   try {
     let page = await app.firstWindow();
     await expect(
       page.getByRole("heading", { name: "Привет, я Уайли." }),
-    ).toBeVisible();
+    ).toBeVisible({ timeout: 25000 });
     const config = await api(page, "/settings");
     await api(page, "/settings", "PUT", {
       ...config,
-      provider: "ollama",
-      base_url: `http://127.0.0.1:${address.port}`,
+      provider: "compatible",
+      base_url: `https://127.0.0.1:${address.port}`,
       model: "mail-fixture",
     });
     await page.getByRole("button", { name: "✉ Почта", exact: true }).click();
@@ -105,6 +101,15 @@ test("mail: real local drafts, review-only model text, native EML, stale guard a
     await page
       .getByLabel("Что написать в письме", { exact: true })
       .fill("Поблагодари и попроси подробности");
+    page.once("dialog", dialog => dialog.dismiss());
+    await page.getByRole("button", { name: "Составить текст письма", exact: true }).click();
+    await expect(page.getByRole("alert")).toContainText("Передача модели отменена");
+    expect(prompts).toHaveLength(0);
+    page.once("dialog", async dialog => {
+      expect(dialog.message()).toContain("mail-fixture");
+      expect(dialog.message()).toContain("https://127.0.0.1:");
+      await dialog.accept();
+    });
     await page
       .getByRole("button", { name: "Составить текст письма", exact: true })
       .click();

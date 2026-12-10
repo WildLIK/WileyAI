@@ -1,4 +1,5 @@
 """Authenticated Gmail API with local drafts and explicitly reviewed sends."""
+from . import memory_privacy
 import asyncio
 
 from anyio import CancelScope
@@ -6,15 +7,15 @@ from fastapi import HTTPException, Request
 from fastapi.responses import Response
 
 from .google_calendar import GoogleClientBody
-from .mail import InboxQuery, ReplyBody, SuggestBody, local_model, GMAIL_SCOPE, GMAIL_SEND_SCOPE
+from .mail import InboxQuery, ReplyBody, SuggestBody, GMAIL_SCOPE, GMAIL_SEND_SCOPE
 from .mail_drafts import DraftBody, Drafts
 from .mail_send import PreviewBody, ConfirmBody
 
 
 def install_mail(app, mail, store, chat_lock, monitor):
     @app.get("/mail/status")
-    def status(conversation_id: str | None = None):
-        return mail.status(store.for_chat(conversation_id))
+    async def status(conversation_id: str | None = None):
+        return mail.status(store.for_chat(conversation_id), verified=await memory_privacy.verified_local(store.settings(), store.root))
 
     @app.put("/mail/gmail/client")
     async def client(body: GoogleClientBody):
@@ -152,6 +153,10 @@ def install_mail(app, mail, store, chat_lock, monitor):
         data = Drafts(store.for_chat(conversation_id)).eml(item_id,expected_updated)
         return Response(data,media_type="message/rfc822",headers={"Cache-Control":"no-store","Content-Disposition":f'attachment; filename="WileyAI-draft-{item_id}.eml"'})
 
+    @app.post("/mail/drafts/{item_id}/suggest-preview")
+    async def suggest_preview(item_id: str, body: SuggestBody, conversation_id: str | None = None):
+        return await mail.suggestion_preview(store.for_chat(conversation_id), item_id, body)
+
     @app.post("/mail/drafts/{item_id}/suggest")
     async def suggest(item_id: str, body: SuggestBody, request: Request, conversation_id: str | None = None):
         if chat_lock.locked(): raise HTTPException(409,"Дождитесь ответа модели или остановите разговор")
@@ -159,7 +164,7 @@ def install_mail(app, mail, store, chat_lock, monitor):
         async def generate():
             async with chat_lock,mail.lock:
                 current = store.settings()
-                with monitor.activity("mail:"+current.model,{"name":current.model,"category":"Черновик письма","location":"local" if local_model(current) else "cloud"}):
+                with monitor.activity("mail:"+current.model,{"name":current.model,"category":"Черновик письма","location":"local" if await memory_privacy.verified_local(current, store.root) else "cloud"}):
                     return await mail.suggest(scoped,item_id,body)
         task = asyncio.create_task(generate())
         try:

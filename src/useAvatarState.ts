@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { idleAvatar, type AvatarSignal } from "./avatarBehavior";
+import { idleAvatar, publishAvatarSignal, type AvatarSignal } from "./avatarBehavior";
 
 /** The desktop arbitrates presentation; a newly opened avatar receives the current turn. */
 export function useAvatarState(local: AvatarSignal): AvatarSignal {
@@ -26,12 +26,9 @@ export function useAvatarState(local: AvatarSignal): AvatarSignal {
   }, []);
   useEffect(() => {
     if (!window.wiley.updateAvatar) return;
-    const publish = () => {
+    return publishAvatarSignal(local, () => {
       void window.wiley.updateAvatar(local).catch(() => {});
-    };
-    publish();
-    const timer = setInterval(publish, 4000);
-    return () => clearInterval(timer);
+    });
   }, [
     local.phase,
     local.emotion,

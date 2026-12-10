@@ -6,4 +6,5 @@ import java.util.function.Consumer;
 interface PhoneActionReply extends Consumer<String> {
     void result(String display, String spoken);
     @Override default void accept(String display) { result(display, display); }
+    default void confirmed(String display, String spoken) { result(display, spoken); }
 }

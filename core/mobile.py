@@ -73,8 +73,9 @@ class MobileServer(uvicorn.Server):
 
 
 class MobileGateway:
-    def __init__(self, root, secret):
+    def __init__(self, root, secret, *, loopback_only=False):
         self.root, self.secret = Path(root), secret
+        self.loopback_only = loopback_only
         self.directory = self.root / "mobile"
         self.server = None
         self.task = None
@@ -180,7 +181,7 @@ class MobileGateway:
             cert, key = await asyncio.to_thread(self._certificate)
             self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
-                self.socket.bind(("0.0.0.0", MOBILE_PORT))
+                self.socket.bind(("127.0.0.1" if self.loopback_only else "0.0.0.0", MOBILE_PORT))
             except OSError as error:
                 self.socket.close()
                 self.socket = None
@@ -281,8 +282,10 @@ class MobileGateway:
                 header = request.headers.get("authorization", "")
                 token = header.removeprefix("Bearer ") if header.startswith("Bearer ") else ""
                 digest = hashlib.sha256(token.encode()).hexdigest()
-                if not token or not any(hmac.compare_digest(digest, d["hash"]) for d in self.devices):
+                device = next((entry for entry in self.devices if hmac.compare_digest(digest, entry["hash"])), None)
+                if not token or not device:
                     return JSONResponse({"detail": "Телефон не подключён или его доступ отозван"}, status_code=401)
+                request.state.peer_id = device["id"]
             response = await call_next(request)
             response.headers["Cache-Control"] = "no-store"
             return response
@@ -313,7 +316,8 @@ class MobileGateway:
             path = "/" + target
             if not allow_route(request.method, path) or not self.client:
                 return JSONResponse({"detail": "Эта функция недоступна с телефона"}, status_code=403)
-            headers = {"Authorization": "Bearer " + self.secret}
+            headers = {"Authorization": "Bearer " + self.secret, "X-Wiley-Device-Scope": "paired-pc",
+                       "X-Wiley-Peer-Id": request.state.peer_id}
             if content_type := request.headers.get("content-type"):
                 if not content_type.startswith(("application/json", "multipart/form-data;")):
                     return JSONResponse({"detail": "Недопустимый формат запроса"}, status_code=415)

@@ -2,6 +2,8 @@
 import uuid
 from datetime import datetime, timezone
 
+from . import memory
+
 LEGACY_CHAT = "legacy"
 
 
@@ -61,8 +63,16 @@ class Spaces:
         with self.store.db() as db:
             return [dict(row) for row in db.execute("SELECT p.*,(SELECT COUNT(*) FROM conversations c WHERE c.project_id=p.id) AS chats FROM projects p ORDER BY updated DESC,id")]
 
-    def conversations(self):
+    def conversations(self, peer_id=None):
         with self.store.db() as db:
+            if peer_id:
+                return [dict(row) for row in db.execute("""SELECT c.id,c.created,c.updated,
+                    COALESCE((SELECT substr(m.content,1,70) FROM messages m
+                        JOIN message_peers p ON p.message_id=m.id AND p.peer_id=?
+                        WHERE m.conversation_id=c.id AND m.role='user' ORDER BY m.created,m.rowid LIMIT 1), 'Чат на ПК') AS title,
+                    (SELECT COUNT(*) FROM messages m JOIN message_peers p ON p.message_id=m.id AND p.peer_id=?
+                        WHERE m.conversation_id=c.id) AS messages
+                    FROM conversations c ORDER BY c.updated DESC,c.id""", (peer_id, peer_id))]
             return [dict(row) for row in db.execute("SELECT c.*,(SELECT COUNT(*) FROM messages m WHERE m.conversation_id=c.id) AS messages FROM conversations c ORDER BY updated DESC,id")]
 
     @staticmethod
@@ -108,6 +118,7 @@ class Spaces:
                 # never silently transferred to a different scope.
                 db.execute("DELETE FROM memory_candidates WHERE source_message_id IN (SELECT id FROM messages WHERE conversation_id=?)", (chat_id,))
                 db.execute("UPDATE memories SET source_message_id=NULL WHERE source_message_id IN (SELECT id FROM messages WHERE conversation_id=?)", (chat_id,))
+                db.execute("UPDATE memory_revisions SET source_message_id=NULL WHERE source_message_id IN (SELECT id FROM messages WHERE conversation_id=?)", (chat_id,))
                 db.execute("DELETE FROM message_memories WHERE message_id IN (SELECT id FROM messages WHERE conversation_id=?)", (chat_id,))
                 db.execute("DELETE FROM chat_dialogue WHERE conversation_id=?", (chat_id,))
             db.execute("UPDATE conversations SET title=?,project_id=?,updated=? WHERE id=?", (self.name(title), project_id, timestamp(), chat_id))
@@ -116,6 +127,7 @@ class Spaces:
     def _delete_chat(db, chat_id):
         db.execute("DELETE FROM memory_candidates WHERE source_message_id IN (SELECT id FROM messages WHERE conversation_id=?)", (chat_id,))
         db.execute("UPDATE memories SET source_message_id=NULL WHERE source_message_id IN (SELECT id FROM messages WHERE conversation_id=?)", (chat_id,))
+        db.execute("UPDATE memory_revisions SET source_message_id=NULL WHERE source_message_id IN (SELECT id FROM messages WHERE conversation_id=?)", (chat_id,))
         for table in ("message_memories", "web_searches"):
             db.execute(f"DELETE FROM {table} WHERE message_id IN (SELECT id FROM messages WHERE conversation_id=?)", (chat_id,))
         for table in ("messages", "documents", "chat_dialogue"):
@@ -137,10 +149,9 @@ class Spaces:
     def delete_project(self, project_id):
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
+            memory.forget(db, project_id, timestamp())
             for row in db.execute("SELECT id FROM conversations WHERE project_id=?", (project_id,)).fetchall():
                 self._delete_chat(db, row[0])
-            db.execute("DELETE FROM message_memories WHERE memory_id IN (SELECT id FROM memories WHERE scope_id=?)", (project_id,))
-            db.execute("DELETE FROM memories_fts WHERE id IN (SELECT id FROM memories WHERE scope_id=?)", (project_id,))
             db.execute("DELETE FROM notifications WHERE task_id IN (SELECT id FROM tasks WHERE scope_id=?)", (project_id,))
             db.execute("DELETE FROM calendar_alerts WHERE event_id IN (SELECT id FROM calendar_events WHERE scope_id=?)", (project_id,))
             db.execute("DELETE FROM project_documents WHERE project_id=?", (project_id,))
@@ -156,7 +167,8 @@ class Spaces:
                 for table in ("google_calendar_links", "google_calendar_auto"):
                     db.execute(f"DELETE FROM {table} WHERE binding_id IN (SELECT id FROM google_calendar_bindings WHERE scope_id=?)", (project_id,))
                 db.execute("DELETE FROM google_calendar_bindings WHERE scope_id=?", (project_id,))
-            for table in ("memories", "memory_candidates", "tasks", "notes", "routines", "calendar_events", "mail_drafts", "mail_bindings", "mail_deliveries", "contacts"):
+            for table in ("memory_candidates", "tasks", "notes", "routines", "calendar_events", "mail_drafts", "mail_bindings", "mail_deliveries", "contacts"):
                 db.execute(f"DELETE FROM {table} WHERE scope_id=?", (project_id,))
             db.execute("DELETE FROM projects WHERE id=?", (project_id,))
             self._ensure_chat(db)
+        self.store.purge_memory_vectors()

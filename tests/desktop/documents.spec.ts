@@ -5,14 +5,16 @@ import {
   type Page,
   type Route,
 } from "@playwright/test";
-import { createServer } from "node:http";
+import { createServer } from "node:https";
+import { modelTls } from "./model-tls";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 test("DOCX uploaded from chat stays attached across chat changes and restart and reaches the model", async () => {
   const prompts: { messages: { role: string; content: string }[] }[] = [];
-  const model = createServer(async (req, res) => {
+  const tls = await modelTls();
+  const model = createServer(tls.credentials, async (req, res) => {
     if (req.method === "GET") {
       res.end('{"data":[]}');
       return;
@@ -40,14 +42,14 @@ test("DOCX uploaded from chat stays attached across chat changes and restart and
   const launch = () =>
     electron.launch({
       args: ["."],
-      env: { ...process.env, WILEYAI_TEST: "1", WILEYAI_DATA_DIR: data },
+      env: { ...process.env, ...tls.env, WILEYAI_TEST: "1", WILEYAI_DATA_DIR: data },
     });
   let app = await launch();
   try {
     let page = await app.firstWindow();
     await expect(
       page.getByRole("heading", { name: "Привет, я Уайли." }),
-    ).toBeVisible();
+    ).toBeVisible({ timeout: 25000 });
     await page.evaluate(async (base_url) => {
       const { url, token } = await window.wiley.connection();
       const headers = {
@@ -68,9 +70,9 @@ test("DOCX uploaded from chat stays attached across chat changes and restart and
       const channel = new BroadcastChannel("wiley-ui");
       channel.postMessage({ type: "settings" });
       channel.close();
-    }, `http://127.0.0.1:${address.port}`);
+    }, `https://127.0.0.1:${address.port}`);
     await page
-      .locator('input[type="file"][accept=".txt,.md,.csv,.pdf,.docx"]')
+      .locator('input[type="file"][accept=".txt,.md,.json,.csv,.pdf,.docx"]')
       .setInputFiles("tests/fixtures/voice-document.docx");
     await expect(page.locator(".doc-chip")).toHaveCount(1);
     await expect(page.locator(".doc-chip")).toContainText("символов текста");
@@ -88,6 +90,11 @@ test("DOCX uploaded from chat stays attached across chat changes and restart and
     await page
       .getByLabel("Сообщение", { exact: true })
       .fill("Что написано в приложенном документе?");
+    page.once("dialog", async dialog => {
+      expect(dialog.message()).toContain("voice-document.docx");
+      expect(dialog.message()).toContain("https://127.0.0.1:");
+      await dialog.accept();
+    });
     await page.getByRole("button", { name: "Отправить", exact: true }).click();
     await expect(page.locator(".message.assistant")).toContainText("7351");
     expect(prompts).toHaveLength(1);
@@ -147,7 +154,8 @@ test("DOCX uploaded from chat stays attached across chat changes and restart and
 
 test("documents: local search, preview, explicit project copy, model selection, window updates and restart", async () => {
   const prompts: { messages: { role: string; content: string }[] }[] = [];
-  const model = createServer(async (req, res) => {
+  const tls = await modelTls();
+  const model = createServer(tls.credentials, async (req, res) => {
     if (req.method === "GET") {
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify({ data: [{ id: "document-test" }] }));
@@ -176,7 +184,7 @@ test("documents: local search, preview, explicit project copy, model selection, 
   const launch = () =>
     electron.launch({
       args: ["."],
-      env: { ...process.env, WILEYAI_TEST: "1", WILEYAI_DATA_DIR: data },
+      env: { ...process.env, ...tls.env, WILEYAI_TEST: "1", WILEYAI_DATA_DIR: data },
     });
   let app = await launch();
   const docs = (page: Page) =>
@@ -196,7 +204,7 @@ test("documents: local search, preview, explicit project copy, model selection, 
     page.on("pageerror", (error) => errors.push(error.message));
     await expect(
       page.getByRole("heading", { name: "Привет, я Уайли." }),
-    ).toBeVisible();
+    ).toBeVisible({ timeout: 25000 });
     await page.evaluate(async (base_url) => {
       const { url, token } = await window.wiley.connection();
       const headers = {
@@ -217,7 +225,7 @@ test("documents: local search, preview, explicit project copy, model selection, 
       const channel = new BroadcastChannel("wiley-ui");
       channel.postMessage({ type: "settings" });
       channel.close();
-    }, `http://127.0.0.1:${address.port}`);
+    }, `https://127.0.0.1:${address.port}`);
     await page.getByRole("button", { name: "＋ Проект", exact: true }).click();
     await page.getByLabel("Название проекта").fill("Документы проекта");
     await page
@@ -299,6 +307,7 @@ test("documents: local search, preview, explicit project copy, model selection, 
       .getByRole("button", { name: "К вопросу · 1/10", exact: true })
       .click();
     await expect(page.locator(".doc-chip")).toHaveCount(1);
+    page.once("dialog", dialog => dialog.accept());
     await send(page, "Какой контрольный код ФЕНИКС в файле?");
     expect(prompts.at(-1)!.messages[0].content).toContain("7351");
     await expect(page.locator(".document-context")).toHaveCount(1);
@@ -337,9 +346,9 @@ test("documents: local search, preview, explicit project copy, model selection, 
           detail: "Выбранный документ удалён. Выберите документы заново",
         }),
       });
-      await page.unroute("**/chat", deletedDocument);
+      await page.unroute("**/documents/preflight", deletedDocument);
     };
-    await page.route("**/chat", deletedDocument);
+    await page.route("**/documents/preflight", deletedDocument);
     await page
       .getByLabel("Сообщение", { exact: true })
       .fill("Сохрани этот вопрос при ошибке выбора файла");

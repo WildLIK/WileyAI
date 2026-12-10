@@ -44,7 +44,110 @@ def test_progress_resume_pause_complete_and_no_secrets(tmp_path, monkeypatch):
     assert not Setup(tmp_path, False).state()["active"]
     resumed.update(ProgressUpdate(completed=True, step=3))
     assert Setup(tmp_path, False).state()["completed"]
-    assert set(json.loads(resumed.path.read_text(encoding="utf-8"))) == {"active", "completed", "step", "mode", "voice_mode", "microphone"}
+    assert set(json.loads(resumed.path.read_text(encoding="utf-8"))) == {"revision", "active", "completed", "step", "mode", "voice_mode", "microphone"}
+
+
+@pytest.mark.parametrize(("old_step", "new_step"), [(0, 0), (1, 1), (2, 2), (3, 4)])
+def test_existing_four_step_progress_migrates_once(tmp_path, old_step, new_step):
+    path = tmp_path / "setup.json"
+    path.write_text(json.dumps({"active": True, "step": old_step, "mode": "cloud"}), encoding="utf-8")
+    setup = Setup(tmp_path, False)
+    assert setup.state()["step"] == new_step
+    assert setup.state()["mode"] == "cloud"
+    setup.update(ProgressUpdate(step=3, mode="skip", voice_mode="silero"))
+    assert Setup(tmp_path, False).state()["step"] == 3
+
+
+def test_finish_without_optional_components_does_not_contact_provider(api, monkeypatch):
+    async def forbidden(config):
+        raise AssertionError("No provider check")
+    monkeypatch.setattr(providers, "list_models", forbidden)
+    before = api.get("/settings").json()
+    api.put("/setup", json={"active": True, "step": 4, "mode": "skip"}).raise_for_status()
+    check = api.post("/setup/check?brain=false").json()
+    assert check["brain"]["error"] == "" and not check["brain"]["connected"]
+    api.put("/setup", json={"active": False, "completed": True}).raise_for_status()
+    assert api.get("/settings").json() == before
+
+
+def test_local_model_probe_uses_selection_without_saving(api, monkeypatch):
+    async def models(config):
+        assert config.base_url == "http://127.0.0.1:11448"
+        return [{"id": "ready:latest", "size": 200}]
+    monkeypatch.setattr(providers, "list_models", models)
+    result = api.post("/setup/ollama", json={"base_url": "http://127.0.0.1:11448", "model": "ready"})
+    result.raise_for_status()
+    assert result.json()["connected"] and result.json()["model_available"]
+    assert api.get("/settings").json()["model"] != "ready"
+
+
+def test_readiness_generation_is_local_bounded_and_excludes_history(api, monkeypatch):
+    async def models(config):
+        return [{"id": config.model}]
+
+    async def model(config, messages, *, max_tokens):
+        assert max_tokens == 24 and len(messages) == 1
+        yield "Проверка."
+    monkeypatch.setattr(providers, "chat", model)
+    monkeypatch.setattr(providers, "list_models", models)
+    assert api.post("/setup/generate").json()["ok"]
+    assert api.get("/messages").json() == []
+    api.patch("/setup/settings", json={"provider": "compatible", "base_url": "https://example.test/v1"}).raise_for_status()
+    assert api.post("/setup/generate").status_code == 400
+
+
+def test_readiness_does_not_run_cloud_model_via_local_ollama(api, monkeypatch):
+    async def models(config):
+        return [{"id": config.model, "remote": True}]
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Remote model must not receive a test prompt")
+
+    monkeypatch.setattr(providers, "chat", forbidden)
+    monkeypatch.setattr(providers, "list_models", models)
+    assert api.post("/setup/generate").status_code == 400
+
+
+def test_no_llm_keeps_provider_settings_and_local_commands(api, monkeypatch):
+    def forbidden(config):
+        raise AssertionError("The model provider must not be contacted")
+    monkeypatch.setattr(providers, "client", forbidden)
+    before = api.get("/settings").json()
+    updated = api.patch("/setup/settings", json={"llm_enabled": False})
+    updated.raise_for_status()
+    assert updated.json()["provider"] == before["provider"]
+    assert updated.json()["model"] == before["model"]
+    question = api.post("/chat", json={"text": "Расскажи про Сатурн"})
+    question.raise_for_status()
+    assert "Модель для общения выключена" in question.text
+    command = api.post("/chat", json={"text": "Какая громкость?"})
+    command.raise_for_status()
+    assert "Модель для общения выключена" not in command.text
+    assert '"type": "done"' in command.text
+
+
+def test_speech_settings_reuse_existing_validation(api):
+    updated = api.patch("/setup/settings", json={
+        "tts_engine": "silero", "tts_voice": "baya", "speak_answers": True,
+        "conversation_wake_required": True, "conversation_wake_word": "Вайли",
+        "conversation_endpoint_mode": "commands",
+    })
+    updated.raise_for_status()
+    assert updated.json()["conversation_wake_word"] == "Вайли"
+    assert updated.json()["tts_engine"] == "silero"
+    assert api.patch("/setup/settings", json={"conversation_wake_word": "<tag>"}).status_code == 422
+
+
+def test_voice_prepares_recognition_without_optional_model_or_synthesis(api, monkeypatch):
+    from core.voice import Voice
+    calls = []
+    monkeypatch.setattr(Voice, "prepare", lambda self, model, engine, speaker: calls.append((model, engine)))
+    def forbidden(config):
+        raise AssertionError("The disabled provider must not be called")
+    monkeypatch.setattr(providers, "client", forbidden)
+    api.patch("/setup/settings", json={"llm_enabled": False, "speak_answers": False, "tts_engine": "silero"}).raise_for_status()
+    assert api.post("/voice/prepare").status_code == 200
+    assert calls == [("small", "")]
 
 
 def test_existing_database_is_never_treated_as_new(tmp_path, monkeypatch):

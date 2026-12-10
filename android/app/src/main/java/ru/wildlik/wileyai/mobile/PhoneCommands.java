@@ -65,7 +65,7 @@ public final class PhoneCommands {
         if (value.matches("[0-9]{1,3}")) { int number = Integer.parseInt(value); return number <= 100 ? number : -1; }
         return SpokenNames.percent(value);
     }
-    private static String cleanRequest(String value) {
+    static String cleanRequest(String value) {
         String cleaned = stripAddress(value);
         for (int i = 0; i < 3; i++) cleaned = cleaned.replaceFirst("(?iu)^(?:а теперь|а еще|теперь|а|еще вопрос|еще|пожалуйста|можешь|можете|давай|будь добра)[, ]+", "");
         return cleaned.replaceFirst("(?iu)[, ]+пожалуйста[.!? ]*$", "").replaceFirst("[.!? ]+$", "").trim();

@@ -58,6 +58,14 @@ export const idleAvatar: AvatarSignal = {
   energy: 0,
 };
 
+export function publishAvatarSignal(signal: AvatarSignal, publish: () => void) {
+  publish();
+  // The desktop expires active sources. An idle reset only needs one update.
+  if (signal.phase === "idle" && !signal.cue && !signal.energy) return;
+  const timer = setInterval(publish, 4000);
+  return () => clearInterval(timer);
+}
+
 export const avatarPresets: {
   gesture: AvatarGesture;
   emotion: AvatarEmotion;

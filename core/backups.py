@@ -14,7 +14,7 @@ import uuid
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from .config import Settings
-from .memory import fingerprint, normalized
+from .memory import MAX_LINKS_PER_RECORD, canonical_identity, contains_secret, fingerprint, normalized, rebuild_index as rebuild_memory_index
 from .storage import Store, now
 from .websearch import public_url
 from .routines import Step, RoutineBody
@@ -35,6 +35,16 @@ MAX_RECORDS = 200_000
 Id = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
 ScopeId = Id | Literal[""]
 Bit = Annotated[int, Field(ge=0, le=1)]
+MemoryCategory = Literal["fact", "preference", "profile", "project", "event", "person_relation"]
+MemoryStatus = Literal["active", "archived", "disputed"]
+MemorySource = Literal["legacy", "manual", "explicit", "candidate", "imported", "automatic"]
+BACKUP_VERSION = 12
+LOCAL_MEMORY_POLICY = ("memory_share_categories", "memory_share_destination")
+
+
+def without_memory_grants(values):
+    defaults = Settings().model_dump(include=set(LOCAL_MEMORY_POLICY))
+    return {**values, **defaults}
 
 
 def utc(value: str) -> str:
@@ -66,22 +76,57 @@ class Message(Dated):
 
 class Memory(Dated):
     content: str = Field(min_length=1, max_length=6000)  # Preserve older manual records too.
-    category: Literal["fact", "preference", "profile"]
+    category: MemoryCategory
     pinned: Bit
     source_message_id: Id | None
     updated: Timestamp
     revision: int = Field(ge=1)
     scope_id: ScopeId = ""
+    status: MemoryStatus = "active"
+    expires_at: Timestamp | None = None
+    entity: str | None = Field(default=None, max_length=120)
+    source_kind: MemorySource = "legacy"
+
+
+class MemoryRevision(Record):
+    id: Id
+    revision: int = Field(ge=1)
+    content: str = Field(min_length=1, max_length=6000)
+    category: MemoryCategory
+    status: MemoryStatus
+    pinned: Bit
+    expires_at: Timestamp | None
+    entity: str | None = Field(max_length=120)
+    source_message_id: Id | None
+    source_kind: MemorySource
+    updated: Timestamp
+
+
+class MemoryTombstone(Record):
+    id: Id
+    deleted_at: Timestamp
+    scope_id: ScopeId | None = None
+
+
+class SuppressedSource(Record):
+    id: Id
+
+
+class MemoryLink(Record):
+    from_id: Id
+    to_id: Id
+    kind: Literal["about", "applies_to", "decision_for", "refers_to", "supersedes"]
 
 
 class Candidate(Dated):
     content: str = Field(max_length=1200)
-    category: Literal["fact", "preference", "profile"]
+    category: MemoryCategory
     fingerprint: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
     source_message_id: Id
     status: Literal["pending", "accepted", "dismissed"]
     memory_id: Id | None
     scope_id: ScopeId = ""
+    expires_at: Timestamp | None = None
 
 
 class Reference(Record):
@@ -228,6 +273,8 @@ TABLES = {
     "mail_drafts": MailDraft,
     "contacts": Contact,
     "project_documents": ProjectDocument,
+    "memory_revisions": MemoryRevision, "memory_tombstones": MemoryTombstone,
+    "memory_suppressed_sources": SuppressedSource, "memory_links": MemoryLink,
 }
 
 
@@ -250,11 +297,15 @@ class Data(Record):
     mail_drafts: list[MailDraft] = Field(default_factory=list)
     contacts: list[Contact] = Field(default_factory=list)
     project_documents: list[ProjectDocument] = Field(default_factory=list)
+    memory_revisions: list[MemoryRevision] = Field(default_factory=list)
+    memory_tombstones: list[MemoryTombstone] = Field(default_factory=list)
+    memory_suppressed_sources: list[SuppressedSource] = Field(default_factory=list)
+    memory_links: list[MemoryLink] = Field(default_factory=list)
 
 
 class Bundle(Record):
     format: Literal["wileyai.backup"]
-    version: Literal[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    version: Literal[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
     created: Timestamp
     settings: dict
     data: Data
@@ -285,6 +336,12 @@ def parse(data: bytes) -> Bundle:
         if not isinstance(raw, dict) or type(raw.get("version")) is not int:
             raise ValueError("Неверная версия")
         bundle = Bundle.model_validate(raw)
+        if bundle.version < 13 and any(item.source_kind == "automatic"
+                for item in [*bundle.data.memories, *bundle.data.memory_revisions]):
+            raise ValueError("Происхождение автоматических фактов требует формат 13")
+        if bundle.version < 12 and (bundle.data.memory_revisions or bundle.data.memory_links
+                                    or bundle.data.memory_tombstones or bundle.data.memory_suppressed_sources):
+            raise ValueError("История памяти и отметки удаления требуют формат 12")
         if bundle.version < 11 and any(row.parent_id or (row.recurrence and (json.loads(row.recurrence).get("excluded") or json.loads(row.recurrence).get("rule") == "monthly")) for row in bundle.data.calendar_events):
             raise ValueError("Месячные повторы и исключения требуют формат 11")
         if bundle.version < 11 and any(row.attachments for row in bundle.data.mail_drafts):
@@ -321,12 +378,16 @@ def parse(data: bytes) -> Bundle:
             bundle.data.conversations = [Conversation(id="legacy", title="Переписка до обновления", project_id=None, created=bundle.created, updated=bundle.created)]
         if set(bundle.settings) - Settings.model_fields.keys():
             raise ValueError("Неизвестные настройки")
-        bundle.settings = Settings.model_validate(bundle.settings, strict=True).model_dump()
+        bundle.settings = without_memory_grants(Settings.model_validate(bundle.settings, strict=True).model_dump())
         tables = bundle.data.model_dump()
         if sum(map(len, tables.values())) > MAX_RECORDS:
             raise ValueError("Слишком много записей")
         for name, rows in tables.items():
-            keys = [(row["message_id"], row["memory_id"]) if name == "message_memories" else row["message_id"] if name == "web_searches" else row["id"] for row in rows]
+            fields = {
+                "message_memories": ("message_id", "memory_id"), "web_searches": ("message_id",),
+                "memory_revisions": ("id", "revision"), "memory_links": ("from_id", "to_id", "kind"),
+            }.get(name, ("id",))
+            keys = [tuple(row[field] for field in fields) for row in rows]
             if len(keys) != len(set(keys)):
                 raise ValueError("Повторяющиеся записи")
         messages = {row["id"]: row for row in tables["messages"]}
@@ -406,6 +467,28 @@ def parse(data: bytes) -> Bundle:
         for memory in memories.values():
             if memory["source_message_id"] is not None and (messages.get(memory["source_message_id"], {}).get("role") != "user" or message_scope(memory["source_message_id"]) != memory["scope_id"]):
                 raise ValueError("Неверный источник памяти")
+        removed = {canonical_identity(row["id"]) for row in tables["memory_tombstones"]}
+        if removed.intersection(map(canonical_identity, memories)):
+            raise ValueError("Удалённая запись присутствует в памяти")
+        for revision in tables["memory_revisions"]:
+            entry = memories.get(revision["id"])
+            if not entry or revision["revision"] > entry["revision"]:
+                raise ValueError("Неверная история памяти")
+            if revision["revision"] == entry["revision"] and any(revision[key] != entry[key]
+                    for key in ("content", "category", "status", "expires_at", "entity", "source_kind", "source_message_id")):
+                raise ValueError("Актуальная редакция памяти не совпадает с историей")
+            source = revision["source_message_id"]
+            if source and (messages.get(source, {}).get("role") != "user" or message_scope(source) != entry["scope_id"]):
+                raise ValueError("Неверный источник редакции памяти")
+        for row in tables["memory_links"]:
+            left, right = memories.get(row["from_id"]), memories.get(row["to_id"])
+            if not left or not right or row["from_id"] == row["to_id"] or left["scope_id"] != right["scope_id"]:
+                raise ValueError("Неверная связь памяти")
+        if any(count > MAX_LINKS_PER_RECORD for count in Counter(row["from_id"] for row in tables["memory_links"]).values()):
+            raise ValueError("Слишком много связей одной записи памяти")
+        if any(contains_secret(row["content"]) or contains_secret(row.get("entity") or "")
+               for table in ("memories", "memory_revisions", "memory_candidates") for row in tables[table]):
+            raise ValueError("Копия содержит секреты в памяти")
         for ref in tables["message_memories"]:
             if messages.get(ref["message_id"], {}).get("role") != "assistant" or ref["memory_id"] not in memories or ref["revision"] > memories[ref["memory_id"]]["revision"]:
                 raise ValueError("Неверная ссылка памяти")
@@ -460,7 +543,13 @@ def snapshot(db) -> dict:
     tables = {}
     for name, schema in TABLES.items():
         columns = ",".join(schema.model_fields)
+        if name in {"memories", "memory_revisions"}:
+            columns += ",automatic"
         tables[name] = [dict(row) for row in db.execute(f"SELECT {columns} FROM {name} ORDER BY rowid")]
+        if name in {"memories", "memory_revisions"}:
+            for item in tables[name]:
+                if item.pop("automatic"):
+                    item["source_kind"] = "automatic"
         if name == "web_searches":
             for item in tables[name]:
                 item["results"] = json.loads(item["results"])
@@ -474,7 +563,9 @@ def snapshot(db) -> dict:
             for item in tables[name]:
                 for key in ("to_addresses", "cc_addresses", "bcc_addresses", "attachments"):
                     item[key] = json.loads(item[key])
-    return {"format": "wileyai.backup", "version": 11, "created": now(), "settings": settings.model_dump(), "data": tables}
+    version = 13 if any(item["source_kind"] == "automatic"
+        for name in ("memories", "memory_revisions") for item in tables[name]) else BACKUP_VERSION
+    return {"format": "wileyai.backup", "version": version, "created": now(), "settings": without_memory_grants(settings.model_dump()), "data": tables}
 
 
 def state_digest(db, value: dict) -> str:
@@ -550,15 +641,37 @@ class Backups:
                         pass
                 raise ValueError("Не удалось сохранить защитную копию. Текущие данные не изменены") from error
             tables = bundle.data.model_dump()
+            # A local ownership decision to forget survives restoration of an older backup.
+            blocked = {canonical_identity(row[0]) for row in db.execute("SELECT id FROM memory_tombstones")}
+            blocked.update(canonical_identity(row["id"]) for row in tables["memory_tombstones"])
+            def was_forgotten(value):
+                return value is not None and canonical_identity(value) in blocked
+            suppressed = {row[0] for row in db.execute("SELECT id FROM memory_suppressed_sources")}
+            suppressed.update(row["id"] for row in tables["memory_suppressed_sources"])
+            tables["memory_candidates"] = [row for row in tables["memory_candidates"]
+                if not was_forgotten(row["memory_id"]) and row["source_message_id"] not in suppressed]
+            tables["memories"] = [row for row in tables["memories"] if not was_forgotten(row["id"])]
+            tables["memory_revisions"] = [row for row in tables["memory_revisions"] if not was_forgotten(row["id"])]
+            tables["message_memories"] = [row for row in tables["message_memories"] if not was_forgotten(row["memory_id"])]
+            tables["memory_links"] = [row for row in tables["memory_links"] if not was_forgotten(row["from_id"]) and not was_forgotten(row["to_id"])]
+            for name in ("memory_tombstones", "memory_suppressed_sources"):
+                fields = tuple(TABLES[name].model_fields)
+                db.executemany(f"INSERT OR IGNORE INTO {name} VALUES ({','.join('?' for _ in fields)})",
+                               [tuple(row[field] for field in fields) for row in tables[name]])
             for name in TABLES:
-                if name == "aliases" and not aliases:
+                if (name == "aliases" and not aliases) or name in {"memory_tombstones", "memory_suppressed_sources"}:
                     continue
                 db.execute(f"DELETE FROM {name}")
                 rows = tables[name]
                 columns = list(TABLES[name].model_fields)
+                if name in {"memories", "memory_revisions"}:
+                    columns.append("automatic")
+                    rows = [{**row, "automatic": int(row["source_kind"] == "automatic"),
+                             "source_kind": "candidate" if row["source_kind"] == "automatic" else row["source_kind"]} for row in rows]
                 if name == "memories":
-                    columns.append("fingerprint")
-                    rows = [{**row, "fingerprint": fingerprint(row["content"])} for row in rows]
+                    columns.extend(("fingerprint", "entity_key"))
+                    rows = [{**row, "fingerprint": fingerprint(row["content"]),
+                             "entity_key": normalized(row["entity"]) if row["entity"] else None} for row in rows]
                 if name == "web_searches":
                     rows = [{**row, "results": json.dumps(row["results"], ensure_ascii=False)} for row in rows]
                 if name == "messages":
@@ -570,10 +683,15 @@ class Backups:
                     rows = [{**row, **{key: json.dumps(row[key], ensure_ascii=False) for key in ("to_addresses", "cc_addresses", "bcc_addresses", "attachments")}} for row in rows]
                 if rows:
                     db.executemany(f"INSERT INTO {name} ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})", [tuple(row[column] for column in columns) for row in rows])
-            db.execute("DELETE FROM memories_fts")
+            from .peer_memory import revoke_all
+            revoke_all(db)
             rebuild_document_index(db)
             rebuild_history_index(db)
-            db.executemany("INSERT INTO memories_fts VALUES (?,?)", [(row["id"], normalized(row["content"])) for row in tables["memories"]])
+            rebuild_memory_index(db)
+            db.execute("""INSERT OR IGNORE INTO memory_revisions
+                (id,revision,content,category,status,pinned,expires_at,entity,source_message_id,source_kind,updated,automatic)
+                SELECT id,revision,content,category,status,pinned,expires_at,entity,source_message_id,source_kind,updated,automatic FROM memories""")
+            db.execute("DELETE FROM memory_evidence")
             db.execute("DELETE FROM dialogue_state")
             db.execute("DELETE FROM chat_dialogue")
             # Restoring local data must never retain authority to overwrite a remote calendar.

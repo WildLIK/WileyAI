@@ -1,6 +1,7 @@
 package ru.wildlik.wileyai.mobile;
 
 import android.accessibilityservice.AccessibilityService;
+import android.app.KeyguardManager;
 import android.content.Context;
 import android.graphics.Rect;
 import android.os.Build;
@@ -74,12 +75,12 @@ public final class ScreenObservationService extends AccessibilityService {
     }
     static boolean current(Context context,Map<String,Object> snapshot,AndroidToolExecutor.Host host,boolean verifyContent){
         ScreenObservationService service=active;AccessibilityNodeInfo root=null;
-        if(service==null||!host.active()||!host.screenAuthorized()||!context.getSharedPreferences("wiley-mobile",0).getBoolean("screen_observation_enabled",false))return false;
+        if(service==null||!host.active()||!host.screenAuthorized()||!screenUnlocked(context)||!context.getSharedPreferences("wiley-mobile",0).getBoolean("screen_observation_enabled",false))return false;
         try{
             String pkg=(String)snapshot.get("package");
             if(!ScreenAppPermissions.allowed(context,pkg))return false;
             root=targetRoot(service,host);
-            if(root==null||!Objects.equals(snapshot.get("window_id"),root.getWindowId())||!Objects.equals(pkg,String.valueOf(root.getPackageName()))||service!=active||!host.active()||!host.screenAuthorized())return false;
+            if(root==null||!Objects.equals(snapshot.get("window_id"),root.getWindowId())||!Objects.equals(pkg,String.valueOf(root.getPackageName()))||service!=active||!host.active()||!host.screenAuthorized()||!screenUnlocked(context))return false;
             // A third-party app may change its tree without emitting an event.
             // Always re-read before sending data to the model or returning a result.
             if(!verifyContent)return true;
@@ -91,7 +92,7 @@ public final class ScreenObservationService extends AccessibilityService {
             if(fresh.cancelled||fresh.protectedScreen||fresh.truncated||!allowed.getAsBoolean())return false;
             Object raw=snapshot.get("elements");if(!(raw instanceof List<?> old)||old.size()!=fresh.elements.size())return false;
             for(int i=0;i<old.size();i++){if(!(old.get(i) instanceof Map<?,?> item))return false;Map<Object,Object> original=new LinkedHashMap<>(item);original.remove("id");if(!original.equals(fresh.elements.get(i)))return false;}
-            return allowed.getAsBoolean()&&ScreenAppPermissions.allowed(context,pkg);
+            return allowed.getAsBoolean()&&ScreenAppPermissions.allowed(context,pkg)&&screenUnlocked(context);
         }catch(Exception ignored){return false;}finally{if(root!=null)root.recycle();}
     }
     private static AndroidTools.Result answer(AndroidTools.Call call,String status,String text,Map<String,Object> data){return new AndroidTools.Result(call.tool(),status,text,data);}
@@ -100,6 +101,7 @@ public final class ScreenObservationService extends AccessibilityService {
         if(service==null)return answer(call,"unavailable","Служба наблюдения недоступна. Включите её вручную в специальных возможностях Android.",Map.of("detail","service_missing"));
         if(!host.active()||!host.screenAuthorized())return answer(call,"cancelled","Наблюдение отменено.",Map.of());
         if(!context.getSharedPreferences("wiley-mobile",0).getBoolean("screen_observation_enabled",false))return answer(call,"permission_required","Включите наблюдение экрана в инструментах WileyAI.",Map.of());
+        if(!screenUnlocked(context))return lockedAnswer(call);
         long now=SystemClock.elapsedRealtime();synchronized(service){if(now-service.lastRequest<1000)return answer(call,"rate_limited","Повторите запрос через секунду.",Map.of());service.lastRequest=now;}
         long version=service.revision.get();AccessibilityNodeInfo root=null,verify=null;
         try{
@@ -116,6 +118,7 @@ public final class ScreenObservationService extends AccessibilityService {
             if(c.cancelled)return answer(call,"cancelled","Наблюдение отменено или экран изменился.",Map.of("detail","cancelled"));
             if(c.protectedScreen)return answer(call,"protected","Экран содержит защищённые поля; содержимое не читается.",Map.of());
             if(c.truncated)return answer(call,"partial","Дерево слишком велико или неполно для безопасной проверки.",Map.of("truncated",true));
+            if(!screenUnlocked(context))return lockedAnswer(call);
             verify=targetRoot(service,host);
             if(!host.active()||!host.screenAuthorized()||!context.getSharedPreferences("wiley-mobile",0).getBoolean("screen_observation_enabled",false)||active!=service||verify==null||root.getWindowId()!=verify.getWindowId()||!Objects.equals(root.getPackageName(),verify.getPackageName()))return answer(call,"cancelled","Экран изменился или запрос отменён; повторите его.",Map.of("detail","window_changed"));
             Collector current=new Collector(allowed);current.visit(verify,0,-1);
@@ -139,9 +142,19 @@ public final class ScreenObservationService extends AccessibilityService {
                 else if(selected.size()>1)text+=". Уточните нужный элемент.";
             }
             else text=selected.isEmpty()?"Android предоставил дерево, но знакомые безопасные элементы не найдены.":"Вижу элементы: "+summarize(selected)+". Показана только безопасная часть экрана.";
+            if(!screenUnlocked(context))return lockedAnswer(call);
             return answer(call,"verified",text,Map.of("package",pkg,"window_id",root.getWindowId(),"revision",version,"snapshot_id",id,"timestamp",System.currentTimeMillis(),"tree_quality","partial","elements",selected,"matches",selected.size()));
         }catch(Exception problem){return answer(call,"unavailable","Android не предоставил безопасный снимок окна.",Map.of("detail","no_snapshot"));}
         finally{if(verify!=null)verify.recycle();if(root!=null)root.recycle();}
+    }
+    private static AndroidTools.Result lockedAnswer(AndroidTools.Call call){
+        return answer(call,"protected","Разблокируйте устройство для наблюдения экрана.",Map.of("detail","device_locked"));
+    }
+    private static boolean screenUnlocked(Context context){
+        try{
+            KeyguardManager manager=context.getSystemService(KeyguardManager.class);
+            return manager!=null&&!manager.isDeviceLocked()&&!manager.isKeyguardLocked();
+        }catch(RuntimeException unavailable){return false;}
     }
     private static String summarize(List<Map<String,Object>> list){List<String> out=new ArrayList<>();for(Map<String,Object> e:list){if(out.size()==8)break;String text=(String)e.get("text");if(text.isEmpty())text=(String)e.get("description");if(text.isEmpty())text=Boolean.TRUE.equals(e.get("editable"))?"поле ввода":"элемент без подписи";out.add(text);}return String.join(", ",out)+(list.size()>8?" и ещё "+(list.size()-8):"");}
     private static final class Collector {
@@ -152,8 +165,13 @@ public final class ScreenObservationService extends AccessibilityService {
             if(!allowed.getAsBoolean()){cancelled=true;return;}
             if(SystemClock.elapsedRealtime()>deadline){truncated=true;return;}
             if(depth>12||++visited>150){truncated=true;return;}
-            int type=node.getInputType();int variation=type&android.text.InputType.TYPE_MASK_VARIATION;
-            if(node.isPassword()||(node.isEditable()&&(variation==android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD||variation==android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD||variation==android.text.InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD||variation==android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD))||(Build.VERSION.SDK_INT>=34&&node.isAccessibilityDataSensitive())){protectedScreen=true;return;}
+            int type=node.getInputType(),variation=type&android.text.InputType.TYPE_MASK_VARIATION,inputClass=type&android.text.InputType.TYPE_MASK_CLASS;
+            boolean textPassword=variation==android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                ||variation==android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD||variation==android.text.InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD;
+            boolean numberPassword=variation==android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD;
+            boolean passwordInput=inputClass==android.text.InputType.TYPE_CLASS_TEXT?textPassword
+                :inputClass==android.text.InputType.TYPE_CLASS_NUMBER?numberPassword:inputClass==0&&(textPassword||numberPassword);
+            if(node.isPassword()||node.isEditable()&&passwordInput||(Build.VERSION.SDK_INT>=34&&node.isAccessibilityDataSensitive())){protectedScreen=true;return;}
             CharSequence cls=node.getClassName();String className=cls==null?"":cls.toString();
             if(ScreenPrivacy.protectedName(className)){protectedScreen=true;return;}
             if(node.isVisibleToUser()){

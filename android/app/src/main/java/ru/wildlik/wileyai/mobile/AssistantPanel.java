@@ -12,7 +12,7 @@ final class AssistantPanel {
     private final Activity activity; private final MobileUi ui; private final BooleanSupplier modelInstalled;
     private final RuntimeAccess access;
     private final Runnable downloadVosk, speechSettings;
-    private TextView state; private Button enable, wakeEngineBtn;
+    private TextView state; private Button enable, wakeEngineBtn, retry;
     private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper()); private boolean closed;
     private final Runnable polling = new Runnable() { public void run() { if (!closed) { refresh(); main.postDelayed(this,1000); } } };
     AssistantPanel(Activity activity, MobileUi ui, RuntimeAccess access, BooleanSupplier modelInstalled,
@@ -24,12 +24,27 @@ final class AssistantPanel {
     void renderSetup(LinearLayout parent) {
         state = ui.text("", 16, ui.theme.accentText); parent.addView(state);
         ui.card(parent, "Как работает голосовой вызов", "Vosk распознаёт фразу вызова без интернета. LiveKit — экспериментальный детектор фразы. CAM++ сравнивает голос с вашим профилем и сам по себе не распознаёт слова.");
-        parent.addView(ui.button("Назначить WileyAI помощником", this::role));
+        parent.addView(ui.button("Настройки цифрового помощника", this::role));
         wakeEngineBtn = ui.button("", this::chooseEngine);
         parent.addView(wakeEngineBtn);
         parent.addView(ui.button("Зарегистрировать мой голос · необязательно", this::enroll));
         enable = ui.button("Включить голосовую активацию", this::toggle);
         parent.addView(enable);
+        retry = ui.button("Повторить запуск", () -> {
+            if (WileyVoiceService.selected(activity) && !WileyVoiceService.ready()) {
+                recoveryHelp();
+                return;
+            }
+            switch (HandsFreeService.activationState(activity)) {
+                case NEED_MODEL -> downloadVosk.run();
+                case NEED_MIC -> access.request(RuntimeAccess.Item.MIC, ui, () -> {
+                    HandsFreeService.recover(activity, true);
+                    refresh();
+                });
+                default -> { HandsFreeService.recover(activity, true); refresh(); }
+            }
+        });
+        parent.addView(retry);
         parent.addView(ui.button("Проверить голосовой вызов", () -> SetupAction.show(ui, "Проверка голосового вызова",
                 "Если фоновый вызов включён, закройте это сообщение и скажите настроенную фразу. Для проверки ручного вызова можно открыть голосовое окно кнопкой ниже.",
                 "Вызвать сейчас", () -> { if (!WileyVoiceService.invoke()) role(); }, null, null)));
@@ -135,6 +150,9 @@ final class AssistantPanel {
         longWait.setOnClickListener(v->ui.dialog().setTitle("Пауза между репликами в разговоре").setItems(new String[]{"15 секунд","30 секунд","60 секунд"},(d,which)->{int value=new int[]{15,30,60}[which];preferences.edit().putInt("conversation_seconds",value).apply();longWait.setText("В разговоре: "+value+" сек.");}).setNegativeButton("Отмена",null).show());parent.addView(longWait);
         Switch listening = new Switch(activity); listening.setText("Говорить «Слушаю» перед командой"); listening.setTextColor(ui.theme.text); listening.setMinHeight(ui.dp(56)); listening.setChecked(preferences.getBoolean("assistant_listening_prompt",true)); listening.setOnCheckedChangeListener((v,on)->preferences.edit().putBoolean("assistant_listening_prompt",on).apply()); ui.styleControl(listening); parent.addView(listening);
         Switch spoken = new Switch(activity); spoken.setText("Отвечать голосом при вызове помощника"); spoken.setTextColor(ui.theme.text); spoken.setMinHeight(ui.dp(56)); spoken.setChecked(activity.getSharedPreferences("wiley-mobile",0).getBoolean("assistant_spoken",true)); spoken.setOnCheckedChangeListener((v,on) -> activity.getSharedPreferences("wiley-mobile",0).edit().putBoolean("assistant_spoken",on).apply()); ui.styleControl(spoken); parent.addView(spoken);
+        ui.setting(parent,"Ранняя озвучка локальных ответов · эксперимент",preferences.getBoolean(VerifiedVoiceText.SETTING,false),
+            on->preferences.edit().putBoolean(VerifiedVoiceText.SETTING,on).apply());
+        parent.addView(ui.text("Для обычного голосового вопроса к выбранной модели телефона.",13,ui.theme.secondary));
         LinearLayout help = ui.disclosure(parent, "Работа в фоне и заблокированный экран");
         help.addView(ui.text("На заблокированном телефоне доступны время, дата, батарея, музыка и громкость. Для запуска приложений и разговора с историей нужно разблокировать телефон. Кнопка или жест вызова цифрового помощника работают и без постоянного прослушивания. На Samsung боковая кнопка настраивается отдельно. Android может остановить службу при принудительной остановке приложения или ограничениях батареи.",14,ui.theme.secondary));
         help.addView(ui.button("Открыть настройки батареи WileyAI", () -> { try { activity.startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:" + activity.getPackageName()))); } catch (Exception ignored) {} }));
@@ -173,7 +191,7 @@ final class AssistantPanel {
     }
 
     private void toggle() {
-        if (HandsFreeService.running()) { HandsFreeService.stop(activity); refresh(); return; }
+        if (HandsFreeService.desired(activity)) { HandsFreeService.stop(activity); refresh(); return; }
         if (!WileyVoiceService.ready()) {
             SetupAction.show(ui,"Подключите цифрового помощника", "Выберите WileyAI в Android и вернитесь сюда.",
                     "Настройки Android",this::role,null,null);
@@ -192,17 +210,34 @@ final class AssistantPanel {
     }
     void refresh() {
         if(state==null)return;
-        boolean configured=activity.getSharedPreferences("wiley-mobile",0).getBoolean("handsfree_enabled",false);
-        boolean running=HandsFreeService.running();
-        String assistant=WileyVoiceService.selected(activity)?WileyVoiceService.ready()?"Помощник Android подключён.":"WileyAI выбрана, служба Android не подключена.":"WileyAI не выбрана помощником Android.";
+        boolean configured = HandsFreeService.desired(activity);
+        boolean selected = WileyVoiceService.selected(activity);
+        boolean waiting = selected && !WileyVoiceService.ready();
+        String assistant = !selected ? "WileyAI не выбрана помощником Android."
+                : !waiting ? "Помощник Android готов."
+                : WileyVoiceService.binderProvided() ? "Android подключает службу WileyAI."
+                : "WileyAI выбрана. Android ещё не подключил службу.";
         String mic=access.granted(RuntimeAccess.Item.MIC)?"Микрофон разрешён.":"Микрофон не разрешён.";
         String vosk=modelInstalled.getAsBoolean()?"Vosk установлен.":"Vosk для фонового вызова ещё не установлен.";
-        String background=running?HandsFreeService.status():configured?"Фоновая активация включена в настройке, но служба не запущена.":"Фоновая активация выключена.";
-        state.setText(assistant+"\n"+mic+"\n"+vosk+"\n"+background);
-        enable.setText(running?"Остановить голосовую активацию":"Включить голосовую активацию");
+        WakeLifecycle.State background = HandsFreeService.activationState(activity);
+        state.setText(assistant+"\n"+mic+"\n"+vosk+"\n"+HandsFreeService.activationLabel(background));
+        enable.setText(configured?"Остановить голосовую активацию":"Включить голосовую активацию");
+        String action = waiting ? "Восстановить подключение" : switch (background) {
+            case NEED_MODEL -> "Скачать Vosk";
+            case NEED_MIC -> "Разрешить микрофон";
+            case START_ERROR, ENGINE_ERROR -> "Повторить запуск";
+            default -> "";
+        };
+        retry.setText(action);
+        retry.setVisibility(action.isEmpty() ? android.view.View.GONE : android.view.View.VISIBLE);
         int engine=WakeSettings.wakeEngine(activity);
         wakeEngineBtn.setText(engine != WakeSettings.ENGINE_VOSK && !WakeModelAssets.hasLiveKit(activity)
                 ? "Движок: LiveKit недоступен · Vosk при наличии" : "Движок: " + WakeSettings.wakeEngineLabel(engine));
+    }
+    private void recoveryHelp() {
+        SetupAction.show(ui,"Восстановление помощника",
+                "Откройте выбор цифрового помощника Android. Временно выберите «Нет», затем снова WileyAI и вернитесь в приложение.",
+                "Настройки Android",this::role,null,null);
     }
     void role() {
         try { activity.startActivity(new Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)); }
@@ -210,8 +245,8 @@ final class AssistantPanel {
     }
     private void start() {
         if (closed || !access.granted(RuntimeAccess.Item.MIC) || !access.granted(RuntimeAccess.Item.NOTICES)) return;
-        try { activity.getSharedPreferences("wiley-mobile",0).edit().putBoolean("handsfree_enabled",true).apply(); activity.startForegroundService(new Intent(activity,HandsFreeService.class).setAction(HandsFreeService.ENABLE)); state.postDelayed(this::refresh, 1000); }
-        catch (RuntimeException denied) { activity.getSharedPreferences("wiley-mobile",0).edit().putBoolean("handsfree_enabled",false).apply(); state.setText("Android запретил запуск. Откройте WileyAI и повторите включение."); }
+        HandsFreeService.setDesired(activity, true);
+        refresh();
     }
     void close() { closed = true; main.removeCallbacks(polling); }
 }

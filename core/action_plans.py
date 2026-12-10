@@ -348,7 +348,7 @@ async def propose(store, settings, text, zone=None, now=None):
             properties["seconds"] = {"type": "null"}
             properties["repeat"]["enum"] = ["none", "keep"]
         async with asyncio.timeout(60):
-            raw = await providers.structured(settings.model_copy(update={"temperature": 0, "response_tokens": max(1800, settings.response_tokens)}), [{"role": "system", "content": prompt}, {"role": "user", "content": text}], schema, max_chars=18000)
+            raw = await providers.structured(settings.model_copy(update={"temperature": 0, "response_tokens": max(1800, settings.response_tokens)}), [{"role": "system", "content": prompt}, {"role": "user", "content": text}], schema, max_chars=18000, private_context_root=store.root)
         decision = Decision.model_validate(json.loads(raw, object_pairs_hook=unique_keys))
         if decision.clarification or not decision.steps: return Outcome("Не удалось составить полный план. Поддержаны задачи, заметки и локальные события календаря. Разделите остальные или неясные поручения. Ничего не изменено.")
         coverage(text, decision.steps, settings.name)

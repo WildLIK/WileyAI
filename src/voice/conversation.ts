@@ -55,6 +55,7 @@ type Options = {
     utteranceId?: number,
   ) => Promise<void>;
   onPhase: (phase: Phase) => void;
+  onPcmActivity?: (active: boolean) => void;
   onError: (error: unknown) => void;
   /** A failed utterance is reported without surrendering the microphone lease. */
   onRecover?: (error: unknown) => void;
@@ -136,6 +137,12 @@ export class Conversation {
   constructor(options: Options) {
     this.options = options;
   }
+  private pcmActive = false;
+  private reportPcm(active: boolean) {
+    if (active === this.pcmActive) return;
+    this.pcmActive = active;
+    this.options.onPcmActivity?.(active);
+  }
   private transition(phase: Phase) {
     if (phase === "listening" && this.options.requireActivation) phase = "awaiting";
     if (phase === "thinking" && this.queuesEnabled)
@@ -175,7 +182,11 @@ export class Conversation {
         }
       }
       await this.options.capture.start(
-        (frame) => this.receive(frame),
+        (frame) => {
+          if (!frame.length || !this.active || version !== this.version) return;
+          this.reportPcm(true);
+          this.receive(frame);
+        },
         (error) => {
           void this.fail(error, version, "capture_error");
         },
@@ -569,6 +580,7 @@ export class Conversation {
     if (this.active) { this.event("request_cancelled", { reason }); this.event("session_stopped", { reason }); }
     this.active = false;
     this.version++;
+    this.reportPcm(false);
     this.controller?.abort();
     this.bargeController?.abort();
     this.bargeController = null;

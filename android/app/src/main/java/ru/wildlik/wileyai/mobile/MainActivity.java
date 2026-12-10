@@ -49,6 +49,9 @@ public final class MainActivity extends Activity {
     private static final int GATEWAY_ATTACHMENT = 76;
     private static final int DIAGNOSTIC_EXPORT = 77;
     private static final int FEEDBACK_EXPORT = 201;
+    private static final int MEMORY_EXPORT = 202;
+    private static final int MEMORY_IMPORT = 203;
+    private byte[] pendingMemoryExport;
     private byte[] pendingFeedback;
     private String pendingDiagnosticExport;
     private final ExecutorService io = Executors.newCachedThreadPool();
@@ -70,6 +73,7 @@ public final class MainActivity extends Activity {
     private SettingsRepository settings;
     private final PcGateway gateway = new PcGateway();
     private LocalChatController localChats;
+    private boolean preferenceTyped;
     private MobileUi ui;
     private SpeechModelManager speechModels;
     private GigaAmModelManager asrModels;
@@ -82,9 +86,14 @@ public final class MainActivity extends Activity {
     private GatewayClient gatewayChat;
     private GatewayPanel gatewayPanel;
     private BrainController brain;
+    private LiveBarView liveBar;
+    private final LiveBarState.Source liveRequest = new LiveBarState.Source();
+    private final LiveBarState.Source liveDownloads = new LiveBarState.Source();
+    private long liveRequestId;
     private BrainPanel brainPanel;
     private LlmModels llmModels;
     private LlmPanel llmPanel;
+    private DownloadCenter downloadCenter;
     private SpeechPanel speechPanel;
     private VoicePanel voicePanel;
     private AssistantPanel assistantPanel;
@@ -110,11 +119,16 @@ public final class MainActivity extends Activity {
     private Button modeSwitch;
     private NeonVoiceView headerLogo; private boolean logoCancelled, logoTerminal;
     private MediaRecorder recorder;
+    private VoiceTelemetry.Capture remoteCapture;
+    private AudioRouteManager.Watch remoteCaptureWatch;
+    private VoiceOutput remoteOutput;
+    private long chatSpeechEpoch;
     private MediaPlayer player;
     private File recording, playback;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        DiagnosticLog.lifecycle(DiagnosticJournal.Event.ACTIVITY_CREATE,state==null?0:1);
         settings = new SettingsRepository(this);
         runtimeAccess = new RuntimeAccess(this);
         firstRun = new FirstRunSetup(this);
@@ -130,13 +144,15 @@ public final class MainActivity extends Activity {
         gigaAmSpeech = new GigaAmSpeechEngine(this, GigaAmRuntime.get(this));
         localVoice = new LocalVoice(this, settings.preferences, this::error);
         localLlm = new LocalLlm(this); cloudChat=new CloudChat(this);gatewayChat=new GatewayClient(this);
-        llmModels = new LlmModels(this, () -> { llmChecked=true; updateEmptyChat(); if (page.equals("llm") && llmPanel != null) llmPanel.refresh(); if (page.equals("chat") && localMode && modeSwitch != null) modeSwitch.setText(headerSourceLabel()); if (page.equals("setup")) setupRefresh.run(); });
+        llmModels = new LlmModels(this, () -> { llmChecked=true; updateEmptyChat(); if (page.equals("llm") && llmPanel != null) llmPanel.refresh(); if (page.equals("chat") && localMode && modeSwitch != null) modeSwitch.setText(headerSourceLabel()); if (page.equals("setup")) setupRefresh.run(); refreshDownloads(); });
         speechModels = new SpeechModelManager(this, () -> {
             voskChecked=true; updateEmptyChat();
+            if (resumed && speechModels.active() != null) HandsFreeService.recover(this, false);
             if (page.equals("speech") && speechPanel != null) speechPanel.refresh();
             if (page.equals("setup")) refreshSetupAndPermissions();
+            refreshDownloads();
         });
-        asrModels = new GigaAmModelManager(this, () -> { gigaChecked=true; updateEmptyChat(); if (page.equals("speech") && speechPanel != null) speechPanel.refresh(); if (page.equals("setup")) setupRefresh.run(); });
+        asrModels = new GigaAmModelManager(this, () -> { gigaChecked=true; updateEmptyChat(); if (page.equals("speech") && speechPanel != null) speechPanel.refresh(); if (page.equals("setup")) setupRefresh.run(); refreshDownloads(); });
         if (Build.VERSION.SDK_INT >= 33) getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::handleBack);
         appCatalog = new AppCatalog(this, settings.preferences, () -> { if (page.equals("apps") && appPanel != null) appPanel.refresh(); });
         brain=new BrainController(this,appCatalog);
@@ -218,6 +234,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        DiagnosticLog.lifecycle(DiagnosticJournal.Event.ACTIVITY_DESTROY,isChangingConfigurations()?1:0);
         releaseManualWake();
         destroyed = true;
         if(brain!=null)brain.close();if(brainPanel!=null)brainPanel.close();
@@ -234,14 +251,14 @@ public final class MainActivity extends Activity {
         localChats.close();
         super.onDestroy();
     }
-    @Override protected void onResume() { super.onResume(); resumed = true;if(ui!=null)ui.pauseArt(false);DiagnosticLog.event(DiagnosticJournal.Event.APP_OPEN,0); refreshSetupAndPermissions();if(brainPanel!=null)brainPanel.refreshScreenStatus(); configureHeaderLogo(); updateEmptyChat();if(gatewayPanel!=null)gatewayPanel.refresh();if(modeSwitch!=null&&localMode)modeSwitch.setText(headerSourceLabel());pingHandler.removeCallbacks(pingLoop); pingHandler.post(pingLoop); }
+    @Override protected void onResume() { super.onResume(); resumed = true; AndroidModelResources.get(this).visibility(true);if(liveBar!=null)liveBar.start();if(ui!=null)ui.pauseArt(false);DiagnosticLog.event(DiagnosticJournal.Event.APP_OPEN,0); refreshSetupAndPermissions();HandsFreeService.recover(this, false);if(brainPanel!=null)brainPanel.refreshScreenStatus(); configureHeaderLogo(); updateEmptyChat();if(gatewayPanel!=null)gatewayPanel.refresh();if(mediaPanel!=null)mediaPanel.refresh();if(modeSwitch!=null&&localMode)modeSwitch.setText(headerSourceLabel());pingHandler.removeCallbacks(pingLoop); pingHandler.post(pingLoop); }
 
     private void refreshSetupAndPermissions() {
         if (assistantPanel != null) assistantPanel.refresh();
         if (permissionPanel != null) permissionPanel.refresh();
         if (page.equals("setup")) setupRefresh.run();
     }
-    @Override protected void onPause() { if(ui!=null)ui.pauseArt(true);DiagnosticLog.event(DiagnosticJournal.Event.APP_BACKGROUND,0);resumed = false;if(headerLogo!=null)headerLogo.paused(true);if(brain!=null)brain.pauseLocal(); offlineSpeech.cancel(); systemSpeech.cancel(); gigaAmSpeech.cancel(); localLlm.cancel(); cloudChat.cancel();localVoice.stop(); saveDraft(); discardRecording(); if (record != null) setRecordIcon(false); pingHandler.removeCallbacks(pingLoop); super.onPause(); }
+    @Override protected void onPause() { if(ui!=null)ui.pauseArt(true);DiagnosticLog.event(DiagnosticJournal.Event.APP_BACKGROUND,0);resumed = false;if(liveBar!=null)liveBar.stop();liveRequest.clear();if(mediaPanel!=null)mediaPanel.pause();if(headerLogo!=null)headerLogo.paused(true);if(brain!=null)brain.pauseLocal(); offlineSpeech.cancel(); systemSpeech.cancel(); gigaAmSpeech.cancel(); localLlm.cancel(); cloudChat.cancel();stopChatSpeech(); saveDraft(); discardRecording(); if (record != null) setRecordIcon(false); pingHandler.removeCallbacks(pingLoop); super.onPause(); }
 
     @Override protected void onSaveInstanceState(Bundle state) { saveDraft(); super.onSaveInstanceState(state); }
     private void saveDraft() {
@@ -275,7 +292,7 @@ public final class MainActivity extends Activity {
     private LinearLayout vertical() { LinearLayout layout = new LinearLayout(this); layout.setOrientation(LinearLayout.VERTICAL); return layout; }
     private LinearLayout row() { LinearLayout layout = new LinearLayout(this); layout.setOrientation(LinearLayout.HORIZONTAL); return layout; }
     private void padded(View view, int top) { view.setPadding(dp(16), dp(top), dp(16), dp(8)); }
-    private void layout() {permissionPanel=null;if(brainPanel!=null){brainPanel.close();brainPanel=null;}if(gatewayPanel!=null){gatewayPanel.close();gatewayPanel=null;} if (mediaPanel != null) { mediaPanel.close(); mediaPanel = null; } if (assistantPanel != null) { assistantPanel.close(); assistantPanel = null; } modeSwitch = null; headerLogo=null; if (!page.equals("llm")) llmPanel = null; pingHandler.removeCallbacks(pingLoop); if (!page.equals("apps")) appPanel = null; if (!page.equals("speech")) speechPanel = null; if (voicePanel != null) { voicePanel.close(); voicePanel = null; } network = null; status = null; composer = null; messages = null; emptyChat = null; send = null; root = ui.root(); }
+    private void layout() {if(liveBar!=null){liveBar.stop();liveBar=null;}permissionPanel=null;if(brainPanel!=null){brainPanel.close();brainPanel=null;}if(gatewayPanel!=null){gatewayPanel.close();gatewayPanel=null;} if (mediaPanel != null) { mediaPanel.close(); mediaPanel = null; } if (assistantPanel != null) { assistantPanel.close(); assistantPanel = null; } modeSwitch = null; headerLogo=null; if (!page.equals("llm")) llmPanel = null; pingHandler.removeCallbacks(pingLoop); if (!page.equals("apps")) appPanel = null; if (!page.equals("speech")) speechPanel = null; if (voicePanel != null) { voicePanel.close(); voicePanel = null; } network = null; status = null; composer = null; messages = null; emptyChat = null; send = null; root = ui.root(); }
     private void note(String message) { if (status != null) { status.setText(message); status.setVisibility(message == null || message.isEmpty() ? View.GONE : View.VISIBLE); } }
     private void error(String message) { DiagnosticLog.event(DiagnosticJournal.Event.UI_ERROR,0);onUi(() -> { if (!isDestroyed() && !isFinishing()) ui.dialog().setTitle("WileyAI").setMessage(message).setPositiveButton("Понятно", null).show(); }); }
     private void background(Runnable work) { if (!destroyed) io.execute(work); }
@@ -360,6 +377,11 @@ public final class MainActivity extends Activity {
         android.graphics.drawable.Drawable historyIcon=getDrawable(R.drawable.nav_chat).mutate();historyIcon.setTint(ui.theme.accentText);historyIcon.setBounds(0,0,dp(18),dp(18));history.setCompoundDrawables(historyIcon,null,null,null);history.setCompoundDrawablePadding(dp(4));history.setOnClickListener(v->showHistoryPopup(history));
         header.addView(history,new LinearLayout.LayoutParams(dp(compactHistory?124:165),dp(48)));root.addView(header);
         title=text(localMode?localTitle:"История ПК",13,ui.theme.secondary);title.setPadding(dp(16),0,dp(16),dp(3));title.setSingleLine(true);title.setEllipsize(android.text.TextUtils.TruncateAt.END);root.addView(title);
+        liveBar = new LiveBarView(this, ui.theme, liveRequest, liveDownloads);
+        LinearLayout.LayoutParams liveParams = new LinearLayout.LayoutParams(-1, -2);
+        liveParams.setMargins(dp(12), dp(2), dp(12), dp(3));
+        root.addView(liveBar, liveParams);
+        if(resumed) liveBar.start();
         network = text(localMode ? "" : "Проверка связи…", 12, ui.theme.accentText);
         if (!localMode) { padded(network, 2); root.addView(network); }
         status = text("", 12, ui.theme.muted); padded(status, 0); status.setMaxLines(2); status.setVisibility(View.GONE); root.addView(status);
@@ -381,9 +403,13 @@ public final class MainActivity extends Activity {
         }
         LinearLayout bar = row(); bar.setGravity(Gravity.CENTER_VERTICAL);bar.setPadding(dp(14),dp(5),dp(14),dp(7));bar.setClipChildren(false);
         composer = field(localMode ? "Например: открой Telegram" : "Сообщение Уайли…"); composer.setMaxLines(4); composer.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        preferenceTyped=true;
         composer.addTextChangedListener(new android.text.TextWatcher() {
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-            public void onTextChanged(CharSequence s, int start, int before, int count) { draftHandler.removeCallbacks(saveDraftLater); draftHandler.postDelayed(saveDraftLater, 400); }
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+                preferenceTyped=ReplyPreference.typedEdit(preferenceTyped,s.length(),count);
+                draftHandler.removeCallbacks(saveDraftLater); draftHandler.postDelayed(saveDraftLater, 400);
+            }
             public void afterTextChanged(android.text.Editable text) {}
         });
         bar.addView(composer, new LinearLayout.LayoutParams(0, -2, 1));
@@ -592,7 +618,7 @@ public final class MainActivity extends Activity {
             String theme = settings.theme();
             ui = new MobileUi(this, section.equals("setup") && "system".equals(theme) ? "aurora" : theme);
         }
-        page = section; setupRefresh = () -> {}; setupTrialStatus = null; layout();
+        page = section; setupRefresh = () -> {}; setupTrialStatus = null; downloadCenter = null; layout();
         String heading = switch(section) {
             case "personal" -> "Моё"; case "commands" -> "Проверка команд"; case "speech" -> "Распознавание речи";
             case "neural" -> "Мозг";case "connections" -> "Gateway";case "apps" -> "Любимые приложения"; case "media" -> "Музыка и YouTube"; case "assistant" -> "Голосовой вызов"; case "voice" -> "Озвучка"; case "llm" -> "Локальные модели"; case "cloud" -> "Облачные модели"; case "pc" -> "Устройства и подключения";
@@ -600,6 +626,7 @@ public final class MainActivity extends Activity {
             case "guide" -> "Подсказки и команды"; case "levels" -> "Уровень управления"; case "notes" -> "Заметки и напоминания"; case "phone_notes" -> "Заметки телефона"; case "phone_reminders" -> "Напоминания телефона";
             case "permissions" -> "Разрешения и безопасность"; case "screen" -> "Наблюдение экрана"; case "app_defaults" -> "Приложения по умолчанию";
             case "setup" -> "Настройка WileyAI";
+            case "downloads" -> "Центр загрузок";
             case "cloud_tools" -> "Инструменты и облако"; case "advanced" -> "Дополнительно"; case "about" -> "О приложении"; default -> "Настройки";
         };
         LinearLayout header = row(); padded(header, 8);
@@ -609,6 +636,19 @@ public final class MainActivity extends Activity {
         ScrollView content = new ScrollView(this); LinearLayout cards = vertical(); padded(cards, 8); content.addView(cards);
         root.addView(content, new LinearLayout.LayoutParams(-1, 0, 1));
         switch (section) {
+            case "downloads":
+                downloadCenter = new DownloadCenter(this, ui, cards);
+                downloadCenter.add(cards, "Vosk", "speech-models", RussianSpeechModel.SPEC.bytes(),
+                        speechModels::busy, () -> speechModels.active() != null, speechModels::partialBytes,
+                        speechModels::detail, speechModels::pause, () -> openSection("speech"));
+                downloadCenter.add(cards, "GigaAM v3", "asr-models", GigaAmModel.totalBytes(),
+                        asrModels::busy, () -> asrModels.active() != null, asrModels::partialBytes,
+                        asrModels::detail, asrModels::pause, () -> openSection("speech"));
+                downloadCenter.add(cards, "Qwen3 0.6B", "llm-models", LlmModels.BYTES,
+                        llmModels::busy, () -> llmModels.active() != null, llmModels::downloaded,
+                        llmModels::status, llmModels::pause, () -> openSection("llm"));
+                refreshDownloads();
+                break;
             case "media":
                 mediaPanel = new MediaPanel(this, ui, appCatalog, () -> resumed && page.equals("media")); mediaPanel.render(cards,()->openSection("app_defaults")); break;
             case "assistant":
@@ -708,6 +748,7 @@ public final class MainActivity extends Activity {
                 ui.link(cards,"Устройства и подключения","Сопряжение и проверка связи с ПК",()->openSection("pc"));
                 ui.link(cards,"Разрешения и безопасность","Системные доступы и согласия",()->openSection("permissions"));
                 ui.link(cards,"Мастер настройки","Разрешения, голос и модели",()->openSection("setup"));
+                ui.link(cards,"Центр загрузок","Модели и свободное место",()->openSection("downloads"));
                 ui.link(cards,"Оформление","Темы WileyAI",this::chooseTheme);
                 ui.link(cards,"Диагностика","Журнал работы и экспорт",this::showDiagnostics);
                 ui.link(cards,"О приложении",ReleaseUpdates.state().offer()==null?"Версия, обновления и обратная связь":
@@ -716,6 +757,17 @@ public final class MainActivity extends Activity {
         }
         if (!section.equals("setup")) navigation(sectionTab(section));
         trackDiagnosticScreenDraw(diagnosticScreenBegan);
+    }
+    private void refreshDownloads() {
+        if (page.equals("downloads") && downloadCenter != null) downloadCenter.refresh();
+        if (llmModels == null || speechModels == null || asrModels == null) return;
+        String sources = java.util.stream.Stream.of(
+                speechModels.downloading() ? "Vosk" : "", asrModels.downloading() ? "GigaAM" : "",
+                llmModels.downloading() ? "Qwen" : "").filter(name -> !name.isEmpty()).collect(java.util.stream.Collectors.joining(", "));
+        if (sources.isEmpty()) liveDownloads.clear();
+        else if (liveDownloads.snapshot() == null)
+            liveDownloads.begin(1, LiveBarState.Stage.DOWNLOAD, sources, android.os.SystemClock.elapsedRealtime());
+        else liveDownloads.update(1, LiveBarState.Stage.DOWNLOAD, sources);
     }
     private String sectionTab(String section){
         if(screenTrail.contains("personal"))return "personal";
@@ -751,6 +803,7 @@ public final class MainActivity extends Activity {
     private void renderSetup(LinearLayout cards) {
         int step = firstRun.step();
         cards.addView(ui.text("Шаг " + (step + 1) + " из 5", 14, ui.theme.accentText));
+        if (step >= 2) ui.link(cards,"Центр загрузок","Хранилище и состояние моделей",()->openSection("downloads"));
         switch (step) {
             case 0 -> ui.card(cards, "Добро пожаловать!", "Попросите Вайли открыть приложение, назвать время или помочь в чате. Можно начать с текста и настроить голос позже.");
             case 1 -> renderSetupPermissions(cards);
@@ -840,7 +893,7 @@ public final class MainActivity extends Activity {
                 + "\nРаспознавание · " + selectedSpeechState()
                 + "\nОзвучка · " + setupVoiceState()
                 + "\nРазговорная модель · " + (llmModels.active() != null && LocalLlmNative.supported() ? "файл установлен. Ответ можно проверить в чате" : "локальная модель не готова. Команды доступны")
-                + "\nГолосовой вызов · " + (HandsFreeService.running() ? HandsFreeService.status() : "служба не запущена"));
+                + "\nГолосовой вызов · " + HandsFreeService.activationLabel(HandsFreeService.activationState(this)));
         setupRefresh.run();
         localVoice.inspect(this::refreshSetupAndPermissions);
     }
@@ -882,26 +935,21 @@ public final class MainActivity extends Activity {
                 public void error(String text) { state(text); }
                 public void result(String text) {
                     if (setupTrialStatus != target || !resumed) return;
-                    PhoneCommands.Action time = PhoneCommands.parse(text,true);
-                    if (time == null || !"info".equals(time.kind) || !"time".equals(time.value)) {
-                        state("Попробуйте ещё раз сказать «Сколько сейчас времени?».");
-                        return;
-                    }
-                    new PhoneActionEngine(MainActivity.this, answer -> {
-                        state(answer);
-                        if (!localVoice.voices().isEmpty()) localVoice.speak(answer);
-                        else state(answer + " · Русский офлайн-голос пока не доступен.");
-                    }, appCatalog,
-                            () -> resumed && setupTrialStatus == target).execute(time);
+                    if (text.isBlank()) { state("Речь не распознана. Повторите «Вайли, сколько времени?»."); return; }
+                    state("Распознано: " + text);
+                    ui.dialog().setTitle("Распознано правильно?").setMessage(text)
+                            .setPositiveButton("Да", (dialog, which) -> state("✓ Распознавание проверено"))
+                            .setNegativeButton("Повторить", (dialog, which) -> startSetupTrial()).show();
                 }
                 public void finished() { releaseManualWake(); }
             });
         };
-        if (HandsFreeService.running()) {
-            if (manualWakeSuspended) return;
-            manualWakeSuspended = true;
-            HandsFreeService.pauseExternal(start);
-        } else start.run();
+        if (manualWakeSuspended) return;
+        manualWakeSuspended = true;
+        if (!HandsFreeService.pauseExternal(this, this, start)) {
+            manualWakeSuspended = false;
+            target.setText("Микрофон занят. Завершите другой голосовой сеанс и повторите.");
+        }
     }
 
     private BrainPanel createBrainPanel(){
@@ -1004,6 +1052,12 @@ public final class MainActivity extends Activity {
         android.widget.Switch artistic=new android.widget.Switch(this);artistic.setText("Художественный фон");artistic.setTextColor(ui.theme.text);artistic.setMinHeight(dp(48));artistic.setChecked(settings.preferences.getBoolean("art_background",true));ui.styleControl(artistic); content.addView(artistic);
         android.widget.Switch live=new android.widget.Switch(this);live.setText("Живой фон");live.setTextColor(ui.theme.text);live.setMinHeight(dp(48));live.setChecked(settings.preferences.getBoolean("art_animation",true));live.setEnabled(artistic.isChecked());ui.styleControl(live); content.addView(live);
         final boolean[] changed={false};final android.app.AlertDialog[] holder=new android.app.AlertDialog[1];
+        android.widget.Switch liveStatus = new android.widget.Switch(this);
+        liveStatus.setText("Строка состояния LiveBar"); liveStatus.setTextColor(ui.theme.text);
+        liveStatus.setMinHeight(dp(48)); ui.styleControl(liveStatus);
+        liveStatus.setChecked(settings.preferences.getBoolean(LiveBarView.ENABLED, true));
+        liveStatus.setOnCheckedChangeListener((v,on) -> settings.preferences.edit().putBoolean(LiveBarView.ENABLED,on).apply());
+        content.addView(liveStatus);
         artistic.setOnCheckedChangeListener((v,on)->{settings.preferences.edit().putBoolean("art_background",on).apply();live.setEnabled(on);changed[0]=true;});
         live.setOnCheckedChangeListener((v,on)->{settings.preferences.edit().putBoolean("art_animation",on).apply();changed[0]=true;});
         int[] thumbs={0,R.drawable.theme_thumb_aurora,R.drawable.theme_thumb_ice,R.drawable.theme_thumb_ember,R.drawable.theme_thumb_nebula};
@@ -1037,6 +1091,28 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if(request==MEMORY_EXPORT){
+            byte[] content=pendingMemoryExport;pendingMemoryExport=null;
+            if(result==RESULT_OK&&data!=null&&data.getData()!=null){
+                if(content==null){error("Сеанс экспорта завершён. Откройте экспорт заново.");return;}
+                Uri target=data.getData();
+                background(()->{
+                    try(java.io.OutputStream output=getContentResolver().openOutputStream(target,"wt")){
+                        if(output==null)throw new java.io.IOException();
+                        output.write(content);
+                    }catch(Exception invalid){onUi(()->error("Не удалось записать файл памяти."));return;}
+                    onUi(()->android.widget.Toast.makeText(this,"Зашифрованный пакет сохранён",android.widget.Toast.LENGTH_SHORT).show());
+                });
+            }
+            return;
+        }
+        if(request==MEMORY_IMPORT){
+            if(result==RESULT_OK&&data!=null&&data.getData()!=null){
+                Uri source=data.getData();
+                memoryPassword("Открыть пакет памяти","Введите пароль, заданный при экспорте.",password->readMemoryPackage(source,password));
+            }
+            return;
+        }
         if (request == FEEDBACK_EXPORT) {
             byte[] archive = pendingFeedback;
             pendingFeedback = null;
@@ -1063,6 +1139,88 @@ public final class MainActivity extends Activity {
             if(size>10*1024*1024){note("Файл превышает 10 МиБ.");return;}if(mime==null){note("Не удалось определить тип файла.");return;}
             String filename=name==null?"attachment":name,contentType=mime;ui.dialog().setTitle("Загрузить вложение?").setMessage(filename+"\n"+(size<0?"Размер проверится при чтении":String.format(Locale.ROOT,"%.2f МиБ",size/1048576.0))+"\nФайл будет передан вашему Gateway. К нейросети он уйдёт после отправки сообщения.").setNegativeButton("Отмена",null).setPositiveButton("Загрузить",(d,w)->{note("Загружаю вложение…");gatewayChat.upload(uri,filename,contentType,this::note);}).show();
         }
+    }
+
+    void exportMemory(String category){
+        memoryPassword("Экспорт памяти",(category.isEmpty()?"Все категории.":"Выбранная категория.")
+            +" Пакет содержит действующие постоянные записи и относящиеся к ним отметки удаления. Пароль нужен для открытия на другом устройстве.",password->{
+            PersonalPreferences personal=new PersonalPreferences(this);
+            note("Шифрую пакет памяти…");
+            PersonalPreferences.useMemory(()->{
+                try{return MemoryTransfer.encrypt(personal.snapshot(category),password);}
+                catch(IllegalArgumentException invalid){throw new IllegalStateException(invalid.getMessage());}
+                finally{java.util.Arrays.fill(password,'\0');}
+            },bundle->{
+                if(destroyed)return;
+                pendingMemoryExport=bundle;
+                Intent save=new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/json").addCategory(Intent.CATEGORY_OPENABLE)
+                    .putExtra(Intent.EXTRA_TITLE,"WileyAI-memory.json");
+                try{startActivityForResult(save,MEMORY_EXPORT);}catch(Exception failed){pendingMemoryExport=null;error("Не удалось открыть сохранение пакета.");}
+            },message->{if(!destroyed)error(message);});
+        });
+    }
+
+    void chooseMemoryImport(){
+        try{startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE),MEMORY_IMPORT);}
+        catch(Exception failed){error("Не удалось открыть выбор пакета памяти.");}
+    }
+
+    private void readMemoryPackage(Uri source,char[] password){
+        PersonalPreferences personal=new PersonalPreferences(this);
+        note("Проверяю пакет памяти…");
+        PersonalPreferences.useMemory(()->{
+            try(java.io.InputStream input=getContentResolver().openInputStream(source)){
+                if(input==null)throw new java.io.IOException();
+                MemoryTransfer.Package transfer=MemoryTransfer.decrypt(MemoryTransfer.read(input),password);
+                return new java.util.AbstractMap.SimpleImmutableEntry<>(transfer,personal.preview(transfer));
+            }catch(java.security.GeneralSecurityException rejected){throw new IllegalStateException("Неверный пароль или файл памяти повреждён.");}
+            catch(IllegalArgumentException rejected){throw new IllegalStateException(rejected.getMessage());}
+            catch(java.io.IOException rejected){throw new IllegalStateException("Файл памяти недоступен или превышает 4 МиБ.");}
+            finally{java.util.Arrays.fill(password,'\0');}
+        },packagePreview->{
+            if(!destroyed)showMemoryImport(personal,packagePreview.getKey(),packagePreview.getValue());
+        },message->{if(!destroyed)error(message);});
+    }
+
+    private void showMemoryImport(PersonalPreferences personal,MemoryTransfer.Package transfer,MemoryRepository.ImportPreview preview){
+        LinearLayout form=ui.vertical();ui.padded(form,12);
+        form.addView(ui.text("Новых записей: "+preview.additions().size()+"\nПовторов: "+preview.duplicates()
+            +"\nКонфликтов: "+preview.conflicts()+"\nРанее забыто: "+preview.blocked()
+            +"\nОтметок удаления: "+preview.deletions().size(),15,ui.theme.secondary));
+        if(preview.conflicts()>0)form.addView(ui.text("При конфликте сохраняется текущая запись.",14,ui.theme.secondary));
+        var deletions=preview.liveDeletions()>0?ui.setting(form,"Удалить совпавшие записи ("+preview.liveDeletions()+")",false,on->{}):null;
+        ui.dialog().setTitle("Предпросмотр импорта").setView(form).setNegativeButton("Отмена",null)
+            .setPositiveButton("Импортировать",(dialog,which)->{
+                boolean allow=deletions!=null&&deletions.isChecked();
+                note("Импортирую память…");
+                PersonalPreferences.useMemory(()->personal.importMemory(transfer,preview,allow),applied->{
+                    if(destroyed)return;
+                    if(page.equals("memory"))openSection("memory");
+                    android.widget.Toast.makeText(this,"Добавлено: "+applied.additions().size()+". Удалено: "+(allow?applied.liveDeletions():0),
+                        android.widget.Toast.LENGTH_LONG).show();
+                },message->{if(!destroyed)error(message);});
+            }).show();
+    }
+
+    private void memoryPassword(String title,String message,java.util.function.Consumer<char[]> accepted){
+        LinearLayout form=ui.vertical();ui.padded(form,12);
+        form.addView(ui.text(message,14,ui.theme.secondary));
+        EditText input=ui.field("Пароль пакета");
+        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        input.setSaveEnabled(false);
+        input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(1024)});
+        form.addView(input);
+        var dialog=ui.dialog().setTitle(title).setView(form).setNegativeButton("Отмена",null).setPositiveButton("Продолжить",null).show();
+        dialog.setOnDismissListener(ignored->input.getText().clear());
+        dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+            var value=input.getText();
+            if(Character.codePointCount(value,0,value.length())<8){input.setError("Введите не менее 8 символов");return;}
+            char[] password=new char[value.length()];
+            android.text.TextUtils.getChars(value,0,value.length(),password,0);
+            dialog.dismiss();
+            accepted.accept(password);
+        });
     }
     private void pickGatewayAttachment(){
         if(chatting.get()||gatewayChat.busy()){note("Дождитесь завершения ответа.");return;}
@@ -1177,14 +1335,14 @@ public final class MainActivity extends Activity {
         if(MemoryCommand.ambiguousMutation(value)){note("Для изменения памяти скажите «запомни, что…» или «забудь, что…».");return;}
         if(ScreenRequest.classify(value)!=ScreenRequest.Kind.NONE){
             composer.setText("");addMessage("user",value);
-            ScreenDispatcher.dispatch(this,appCatalog,value,()->!destroyed&&resumed&&page.equals("chat"),reply->{addMessage("assistant",reply);note("Наблюдение не сохраняется в истории");if(readAloud)localVoice.speak(reply);});
+            ScreenDispatcher.dispatch(this,appCatalog,value,()->!destroyed&&resumed&&page.equals("chat"),reply->{addMessage("assistant",reply);note("Наблюдение не сохраняется в истории");if(readAloud)speakInChat(reply);});
             return;
         }
         if (localMode) {
-            localChats.submit(value, id -> {
+            localChats.submit(value,localChats.localSource(),preferenceTyped, id -> {
                 if (composer != null && composer.getText().toString().trim().equals(value)) composer.setText("");
                 PhoneCommands.Action action = StructuredActionAdapter.requiresPlan(value)?null:PhoneCommands.parse(value, true);
-                if (action != null) new PhoneActionEngine(this, message -> localReply(id, message), appCatalog, () -> resumed).execute(action);
+                if (action != null) new PhoneActionEngine(this, message -> localReply(id, message), appCatalog, () -> resumed).execute(action,value);
                 else if (new ModelManager(this).selected()!=BrainProvider.Kind.LOCAL || (llmModels.active() != null && !llmModels.busy())) generateLocal(id);
                 else {
                     localReply(id, llmModels.busy() ? "Разговорная модель ещё загружается." : "Для свободного разговора нужна модель. Системные команды уже доступны.");
@@ -1197,7 +1355,7 @@ public final class MainActivity extends Activity {
         PhoneCommands.Action local = PhoneCommands.parse(value, phoneTarget);
         if (local != null) {
             composer.setText(""); addMessage("user", value); final LinearLayout expected = messages;
-            new PhoneActionEngine(this, message -> { if (messages == expected) phoneReply(message); }, appCatalog, () -> resumed).execute(local); return;
+            new PhoneActionEngine(this, message -> { if (messages == expected) phoneReply(message); }, appCatalog, () -> resumed).execute(local,value); return;
         }
         String lower = value.toLowerCase(Locale.ROOT);
         boolean explicitPc = lower.matches(".*\\s+на (?:компьютере|пк)[.! ]*$");
@@ -1206,9 +1364,13 @@ public final class MainActivity extends Activity {
             composer.setText(""); addMessage("user", value); addMessage("assistant", "Не распознала команду телефону. Например: «открой YouTube», «пауза», «громкость 50»."); return;
         }
         if (!chatting.compareAndSet(false, true)) return;
+        stopChatSpeech();
+        long speechEpoch=chatSpeechEpoch;
         logoStart();composer.setText(""); addMessage("user", value); streaming = addMessage("assistant", "");
-        send.setEnabled(false); stop.setVisibility(View.VISIBLE); note("Уайли думает…");
+        send.setEnabled(false); updateChatStop(); note("Уайли думает…");
         String id = UUID.randomUUID().toString().replace("-", ""); requestId = id;
+        long liveId = ++liveRequestId;
+        liveRequest.begin(liveId, LiveBarState.Stage.REMOTE, "Компьютер", SystemClock.elapsedRealtime());
         background(() -> {
             StringBuilder answer = new StringBuilder();
             boolean[] actionSpeech = {false}, forceRead = {false}; String[] spokenResult = {""}, speechPreference = {"brief"};
@@ -1228,38 +1390,94 @@ public final class MainActivity extends Activity {
                 onUi(() -> { if (selected.equals(conversation) && streaming != null) MessageRenderer.render(streaming, lastAnswer); note("Ответ получен");logoEnd(true); });
                 String speech = actionSpeech[0] ? ("off".equals(speechPreference[0]) ? "" : "full".equals(speechPreference[0]) ? lastAnswer : spokenResult[0]) : lastAnswer;
                 if ((readAloud || forceRead[0]) && !speech.isEmpty() && selected.equals(conversation) && resumed) {
-                    if (settings.preferences.getBoolean("pc_local_voice", false)) { String spoken = speech; onUi(() -> { if (resumed && selected.equals(conversation)) localVoice.speak(spoken); }); }
-                    else speak(speech);
+                    if (settings.preferences.getBoolean("pc_local_voice", false)) { String spoken = speech; onUi(() -> { if (resumed && speechEpoch==chatSpeechEpoch && selected.equals(conversation)) speakInChat(spoken); }); }
+                    else speak(speech,speechEpoch);
                 }
-            } catch (Exception e) { onUi(() -> { note(e.getMessage());logoEnd(false); if (streaming != null && answer.length() == 0) streaming.setText(e.getMessage()); }); }
-            finally { gateway.activeChat = null; chatting.set(false); requestId = ""; onUi(() -> { if (send != null) send.setEnabled(true); if (stop != null) stop.setVisibility(View.GONE); }); }
+            } catch (Exception e) {
+                onUi(() -> {
+                    settleLiveRequest(liveId, e instanceof java.io.IOException ? LiveBarState.Stage.DISCONNECTED : LiveBarState.Stage.ERROR);
+                    note(e.getMessage());logoEnd(false);
+                    if (streaming != null && answer.length() == 0) streaming.setText(e.getMessage());
+                });
+            } finally {
+                gateway.activeChat = null; chatting.set(false); requestId = "";
+                onUi(() -> {
+                    var snapshot = liveRequest.snapshot();
+                    if (snapshot != null && snapshot.stage()==LiveBarState.Stage.STOPPING)
+                        settleLiveRequest(liveId,LiveBarState.Stage.CANCELLED);
+                    else if (!liveRequest.terminal()) liveRequest.finish(liveId);
+                    if (send != null) send.setEnabled(true);
+                    updateChatStop();
+                });
+            }
         });
     }
     private void handleMemoryCommand(MemoryCommand.Request request){
+        if(request.kind()==MemoryCommand.Kind.OPT_OUT&&localMode){
+            composer.setText("");
+            localChats.excludeFromLearning(()->note("Предложения из этого чата отключены и ожидающие данные чата удалены."));
+            return;
+        }
+        if(request.kind()==MemoryCommand.Kind.OPT_OUT||request.kind()==MemoryCommand.Kind.NO_CHANGE){
+            composer.setText("");
+            note(request.kind()==MemoryCommand.Kind.OPT_OUT
+                ?"Этот разговор не используется для автоматического запоминания."
+                :"Память не изменена.");
+            return;
+        }
+        if(request.kind()==MemoryCommand.Kind.NEEDS_TARGET){
+            note("Укажите конкретный факт или выберите запись в разделе «Память WileyAI».");
+            return;
+        }
         PersonalPreferences memory=new PersonalPreferences(this);
         if(request.kind()==MemoryCommand.Kind.SAVE){
             ui.dialog().setTitle("Сохранить воспоминание?").setMessage(request.text()).setNegativeButton("Отмена",null)
-                .setPositiveButton("Сохранить",(dialog,which)->{
-                    try{memory.saveMemory(null,request.text());composer.setText("");note("Воспоминание сохранено на телефоне");}
-                    catch(IllegalStateException failure){error(failure.getMessage());}
-                }).show();return;
+                .setPositiveButton("Сохранить",(dialog,which)->applyMemoryChange(
+                    ()->memory.saveMemory(null,request.text()),"Воспоминание сохранено на телефоне"))
+                .show();return;
         }
-        java.util.List<PersonalPreferences.Memory> records;
-        try{records=memory.memories();}catch(IllegalStateException failure){error(failure.getMessage());return;}
-        if(request.kind()==MemoryCommand.Kind.LIST){
-            String content=records.isEmpty()?"Воспоминаний пока нет.":android.text.TextUtils.join("\n\n",records.stream().map(PersonalPreferences.Memory::text).toArray(String[]::new));
+        note("Ищу воспоминания…");
+        PersonalPreferences.useMemory(()->switch(request.kind()){
+            case PROJECT -> memory.searchMemories(request.text(),"project",8);
+            case PREFERENCES -> memory.memories("preference",false,8,0);
+            case LIST -> memory.memories("",false,8,0);
+            default -> memory.memories();
+        },records->{if(!destroyed&&resumed&&page.equals("chat"))showMemoryCommand(request,memory,records);},
+            message->{if(!destroyed&&resumed&&page.equals("chat"))error(message);});
+    }
+    private void showMemoryCommand(MemoryCommand.Request request,PersonalPreferences memory,
+                                   java.util.List<PersonalPreferences.Memory> records){
+        if(request.kind()!=MemoryCommand.Kind.FORGET){
+            String content=records.isEmpty()?"Подходящих воспоминаний пока нет.":android.text.TextUtils.join("\n\n",records.stream().map(PersonalPreferences.Memory::text).toArray(String[]::new));
+            note(records.isEmpty()?"Воспоминания не найдены":"Записи найдены на телефоне");
             ui.dialog().setTitle("Память WileyAI").setMessage(content).setPositiveButton("Закрыть",null).show();return;
         }
         java.util.List<PersonalPreferences.Memory> matches=new java.util.ArrayList<>();
         for(var record:records)if(MemoryCommand.matches(record.text(),request.text()))matches.add(record);
-        if(matches.isEmpty()){ui.dialog().setMessage("Подходящее воспоминание не найдено.").setPositiveButton("Закрыть",null).show();return;}
+        if(matches.isEmpty()){note("Подходящее воспоминание не найдено.");return;}
+        note("Выберите запись для удаления");
         java.util.function.Consumer<PersonalPreferences.Memory> confirm=record->ui.dialog().setTitle("Удалить воспоминание?").setMessage(record.text())
-            .setNegativeButton("Отмена",null).setPositiveButton("Удалить",(d,w)->{try{memory.removeMemory(record.id());composer.setText("");note("Воспоминание удалено");}catch(IllegalStateException failure){error(failure.getMessage());}}).show();
+            .setNegativeButton("Отмена",null).setPositiveButton("Удалить",(d,w)->
+                applyMemoryChange(()->memory.removeMemory(record),"Воспоминание удалено")).show();
         if(matches.size()==1)confirm.accept(matches.get(0));else ui.dialog().setTitle("Выберите воспоминание")
             .setItems(matches.stream().map(PersonalPreferences.Memory::text).toArray(String[]::new),(d,i)->confirm.accept(matches.get(i)))
             .setNegativeButton("Отмена",null).show();
     }
+    private void applyMemoryChange(Runnable change,String success){
+        String previousDraft=composer.getText().toString();
+        note("Обновляю память…");
+        PersonalPreferences.useMemory(()->{change.run();return true;},unused->{
+            if(destroyed||!resumed||!page.equals("chat"))return;
+            if(composer!=null&&previousDraft.contentEquals(composer.getText()))composer.setText("");
+            note(success);
+        },message->{if(!destroyed&&resumed&&page.equals("chat"))error(message);});
+    }
     private void stopChat() {
+        boolean audio=localVoice.speaking()||remoteOutput!=null;
+        stopChatSpeech();
+        if(!chatting.get()&&audio){note("Озвучивание остановлено");return;}
+        var activeStatus=liveRequest.snapshot();
+        if(activeStatus!=null)liveRequest.update(liveRequestId,LiveBarState.Stage.STOPPING,activeStatus.source());
         DiagnosticLog.event(DiagnosticJournal.Event.MODEL_CANCEL,0);logoCancelled=true;logoState(NeonVoiceView.Mode.IDLE);
         if(brain!=null&&brain.busy()){brain.cancel();note("Останавливаю план…");return;}
         if(gatewayChat.busy()){gatewayChat.cancelPending(this::note);note("Останавливаю ответ Gateway…");return;}
@@ -1270,11 +1488,14 @@ public final class MainActivity extends Activity {
         background(() -> { try { jsonRequest("/chat/stop", "POST", new JSONObject().put("request_id", id)); } catch (Exception e) { onUi(() -> note(e.getMessage())); } });
     }
 
-    private void phoneReply(String message) { addMessage("assistant", message); note("Команда телефона · локально, без сохранения в истории"); if(readAloud && resumed) localVoice.speak(message); }
+    private void phoneReply(String message) { addMessage("assistant", message); note("Команда телефона · локально, без сохранения в истории"); if(readAloud && resumed) speakInChat(message); }
     private void generateLocal(String id) {
         if (HandsFreeService.answering()) { localReply(id, "Дождитесь окончания голосового ответа помощника."); return; }
         if (!chatting.compareAndSet(false, true)) return;
-        logoStart();stop.setVisibility(View.VISIBLE); send.setEnabled(false); composer.setEnabled(false);
+        stopChatSpeech();
+        long liveId = ++liveRequestId;
+        liveRequest.begin(liveId, LiveBarState.Stage.ROUTING, "", android.os.SystemClock.elapsedRealtime());
+        logoStart();updateChatStop(); send.setEnabled(false); composer.setEnabled(false);
         localChats.context(id, context -> {
             if (destroyed) return;
             ModelManager modelManager=new ModelManager(this);
@@ -1284,11 +1505,14 @@ public final class MainActivity extends Activity {
                 brain.generate(context,new BrainController.Host(){
                     public boolean active(){return !destroyed;}
                     public void state(String text){note(text);}
+                    public void phase(LiveBarState.Stage stage,String source){liveRequest.update(liveId,stage,source);}
                     public void confirm(String plan,java.util.function.Consumer<Boolean> reply){if(!resumed||destroyed){reply.accept(false);return;}ui.dialog().setTitle("Выполнить план?").setMessage(plan).setNegativeButton("Отмена",(d,w)->reply.accept(false)).setOnCancelListener(d->reply.accept(false)).setPositiveButton("Выполнить",(d,w)->reply.accept(true)).show();}
                     public void launch(Intent intent){if(destroyed||((android.app.KeyguardManager)getSystemService(KEYGUARD_SERVICE)).isDeviceLocked())throw new IllegalStateException();startActivity(intent);}
                     public void done(String text){logoEnd(true);localReply(id,text);}
-                    public void error(String text){logoEnd(false);localReply(id,text);}
-                    public void declined(String text){logoTerminal=true;logoState(NeonVoiceView.Mode.ERROR);localReply(id,text);}
+                    public void error(String text){settleLiveRequest(liveId,LiveBarState.Stage.ERROR);logoEnd(false);localReply(id,text);}
+                    public void failure(ProviderStatus.Failure failure){settleLiveRequest(liveId,LiveBarState.failure(failure.code));logoEnd(false);localReply(id,failure.getMessage());}
+                    public void interrupted(String text){settleLiveRequest(liveId,LiveBarState.Stage.PARTIAL);localReply(id,text+"\n\n[Частичный ответ сохранён]");}
+                    public void declined(String text){settleLiveRequest(liveId,LiveBarState.Stage.CANCELLED);logoTerminal=true;logoState(NeonVoiceView.Mode.ERROR);localReply(id,text);}
                     public void finished(){finishLocalAnswer();}
                 });return;
             }
@@ -1296,19 +1520,70 @@ public final class MainActivity extends Activity {
             boolean cloud=CloudChat.enabled(this);
             boolean remote=GatewayClient.enabled(this);
             streaming = addMessage("assistant", remote?"Отвечаю через WileyAI Gateway…":cloud?"Отвечаю через выбранный сервис…":"Загружаю модель телефона…");
+            java.nio.file.Path activeModel = cloud || remote ? null : llmModels.active();
+            String source = remote ? "WileyAI Gateway" : cloud ? "Облако" : activeModel == null ? "Телефон" : "Телефон · " + activeModel.getFileName();
+            if(remote||cloud)liveRequest.update(liveId,LiveBarState.Stage.REMOTE,source);
             LocalLlm.Listener listener = new LocalLlm.Listener() {
+                public void phase(LiveBarState.Stage stage) { liveRequest.update(liveId, stage, source); }
                 public void state(String text) { note(text); }
-                public void partial(String text) { if (streaming != null) { streaming.setText(text); scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN)); } }
-                public void done(String text, boolean stopped) { if(stopped){logoCancelled=true;logoState(NeonVoiceView.Mode.IDLE);}else logoEnd(text!=null&&!text.isEmpty()); if(remote&&gatewayChat.savedResponse()){localChats.load();if(readAloud&&resumed&&localMode)localVoice.speak(text);}else localReply(id, text.isEmpty() ? "Ответ остановлен или не получен. Попробуйте короткий вопрос." : text + (stopped ? "\n\n[Ответ остановлен]" : "")); }
-                public void error(String text) { logoEnd(false);localReply(id, text); }
+                public void partial(String text) { if (!text.isEmpty()) liveRequest.update(liveId, LiveBarState.Stage.GENERATING, source); if (streaming != null) { streaming.setText(text); scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN)); } }
+                public void done(String text, boolean stopped) { if(stopped){settleLiveRequest(liveId,LiveBarState.Stage.CANCELLED);logoCancelled=true;logoState(NeonVoiceView.Mode.IDLE);}else logoEnd(text!=null&&!text.isEmpty()); if(remote&&gatewayChat.savedResponse()){localChats.load();if(readAloud&&resumed&&localMode&&!stopped)speakInChat(text);}else localReply(id, text.isEmpty() ? "Ответ остановлен или не получен. Попробуйте короткий вопрос." : text + (stopped ? "\n\n[Ответ остановлен]" : ""),!stopped); }
+                public void error(String text) { settleLiveRequest(liveId,LiveBarState.Stage.ERROR);logoEnd(false);localReply(id, text); }
+                public void failure(ProviderStatus.Failure failure) {
+                    settleLiveRequest(liveId,LiveBarState.failure(failure.code));logoEnd(false);localReply(id,failure.getMessage());
+                }
+                public void interrupted(String text) {
+                    settleLiveRequest(liveId,LiveBarState.Stage.PARTIAL);logoEnd(false);
+                    if(remote&&gatewayChat.savedResponse())localChats.load();
+                    else localReply(id,text+"\n\n[Частичный ответ сохранён]");
+                }
                 public void finished() { finishLocalAnswer(); }
             };
-            if(remote)gatewayChat.generate(id,context,listener);else if(cloud)cloudChat.generate(context,listener);else localLlm.generate(llmModels.active(),LocalLlm.prompt(context,new PersonalPreferences(this).localResponseContext(context.isEmpty()?"":context.get(context.size()-1).content())),listener);
+            if(remote)gatewayChat.generate(id,context,listener);
+            else if(cloud)cloudChat.generate(context,listener);
+            else {
+                PersonalPreferences personal=new PersonalPreferences(this);
+                String request=context.isEmpty()?"":context.get(context.size()-1).content();
+                if(personal.memoryEnabled()&&!request.isBlank())liveRequest.update(liveId,LiveBarState.Stage.MEMORY_SEARCH,"Телефон");
+                PersonalPreferences.useMemory(()->personal.localResponseContext(request),localContext->{
+                    if(destroyed||liveId!=liveRequestId||!chatting.get())return;
+                    if(logoCancelled||!resumed||!localMode||!page.equals("chat")){finishLocalAnswer();return;}
+                    liveRequest.update(liveId,LiveBarState.Stage.MODEL,source);
+                    localLlm.generate(activeModel,LocalLlm.prompt(context,localContext),listener);
+                },message->{if(!destroyed&&liveId==liveRequestId&&chatting.get()){localReply(id,message);finishLocalAnswer();}});
+            }
         });
     }
     private String phoneModeLabel(){if(new ModelManager(this).selected()==BrainProvider.Kind.ACCOUNT_OAUTH)return new ModelManager(this).label()+"  ▾";if(GatewayClient.enabled(this)){try{JSONObject selected=settings.readGateway();return selected==null?"Gateway · настройка  ▾":selected.optString("provider_name","Gateway")+" · "+selected.optString("model_name","выберите модель")+"  ▾";}catch(Exception ignored){return "Gateway · проверить подключение  ▾";}}if(CloudChat.enabled(this))return "Телефон · облачный чат  ▾";return llmModels.active()!=null?"Телефон · Qwen3 0.6B  ▾":"Телефон · без разговорной модели  ▾";}
-    private void finishLocalAnswer() { if(!logoTerminal)logoState(NeonVoiceView.Mode.IDLE);chatting.set(false); if (send != null) send.setEnabled(localReady); if (composer != null) composer.setEnabled(localReady); if (stop != null) stop.setVisibility(View.GONE); note("Готово · "+new ModelManager(this).label()); }
-    private void localReply(String id, String message) { localChats.reply(id, message); if (readAloud && resumed && localMode) localVoice.speak(message); }
+    private void settleLiveRequest(long liveId, LiveBarState.Stage stage) {
+        liveRequest.end(liveId, stage);
+        new Handler(android.os.Looper.getMainLooper()).postDelayed(() -> liveRequest.finish(liveId), 4500);
+    }
+    private void finishLocalAnswer() {
+        var snapshot = liveRequest.snapshot();
+        if(snapshot!=null && !liveRequest.terminal())
+            liveRequest.finish(liveRequestId); if(!logoTerminal)logoState(NeonVoiceView.Mode.IDLE);chatting.set(false); if (send != null) send.setEnabled(localReady); if (composer != null) composer.setEnabled(localReady); updateChatStop(); note("Готово · "+new ModelManager(this).label()); }
+    private void localReply(String id,String message){localReply(id,message,true);}
+    private void localReply(String id,String message,boolean speak){
+        localChats.reply(id,message);
+        if(speak&&readAloud&&resumed&&localMode)speakInChat(message);
+    }
+    private void speakInChat(String text){
+        if(!resumed||!page.equals("chat")||text==null||text.isBlank())return;
+        localVoice.speakCompleted(text,this::updateChatStop);
+        updateChatStop();
+    }
+    private void updateChatStop(){
+        if(stop==null||!page.equals("chat"))return;
+        boolean generating=chatting.get();
+        stop.setText(generating?"Остановить ответ":"Остановить озвучивание");
+        stop.setVisibility(generating||localVoice.speaking()||remoteOutput!=null?View.VISIBLE:View.GONE);
+    }
+    private void stopChatSpeech(){
+        chatSpeechEpoch++;
+        localVoice.stop();
+        releasePlayer();
+    }
     private void setRecordIcon(boolean recording) {if(record!=null)ui.controlIcon(record,recording?R.drawable.ui_stop:R.drawable.ui_mic);}
     private void toggleRecording() {
         if (recognitionBusy()) { if (systemSpeech.busy()) systemSpeech.finish(); else if (gigaAmSpeech.busy()) gigaAmSpeech.finish(); else offlineSpeech.finish(); note("Завершаю распознавание…"); return; }
@@ -1323,11 +1598,14 @@ public final class MainActivity extends Activity {
             if (!checkSpeechSetup(engine)) return;
             note("Голосовое окно недоступно. Запускаю распознавание в чате…");
             manualWakeSuspended=true;
-            HandsFreeService.pauseExternal(() -> {
+            if (!HandsFreeService.pauseExternal(this, this, () -> {
                 if(destroyed || !resumed || !localMode || !page.equals("chat") || composer==null) { releaseManualWake(); return; }
                 beginLocalRecognition();
                 if(!recognitionBusy()) releaseManualWake();
-            });
+            })) {
+                manualWakeSuspended = false;
+                note("Микрофон занят. Повторите после окончания другого голосового сеанса.");
+            }
             return;
         }
         if (localMode && !checkSpeechSetup(settings.preferences.getInt("asr_engine",0))) return;
@@ -1337,11 +1615,20 @@ public final class MainActivity extends Activity {
             runtimeAccess.request(RuntimeAccess.Item.MIC,ui,() -> { if (page.equals("chat")) toggleRecording(); });
             return;
         }
-        if (localMode) beginLocalRecognition(); else beginRecording();
+        if (!localMode) { beginRecording(); return; }
+        manualWakeSuspended = true;
+        if (!HandsFreeService.pauseExternal(this, this, () -> {
+            if (resumed) beginLocalRecognition();
+            if (!recognitionBusy()) releaseManualWake();
+        })) {
+            manualWakeSuspended = false;
+            note("Микрофон занят. Повторите после окончания другого голосового сеанса.");
+        }
     }
     @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(code, permissions, results);
         runtimeAccess.returned(code, permissions, results, ui, this::refreshSetupAndPermissions);
+        if (resumed) HandsFreeService.recover(this, false);
     }
 
     private boolean checkSpeechSetup(int engine) {
@@ -1365,29 +1652,46 @@ public final class MainActivity extends Activity {
         }
         return true;
     }
-    private void releaseManualWake(){if(manualWakeSuspended){manualWakeSuspended=false;HandsFreeService.resumeExternal();}}
+    private void releaseManualWake(){if(manualWakeSuspended){manualWakeSuspended=false;HandsFreeService.resumeExternal(this);}}
     private void beginLocalRecognition() {
         if (!localMode || destroyed || !page.equals("chat")) return;
         final int asrEngine = settings.preferences.getInt("asr_engine", 0);
-        if (asrEngine == 0 && (speechModels.active() == null || speechModels.busy())) return;
-        if (asrEngine == 3 && (asrModels.active() == null || asrModels.busy())) { note("Модель GigaAM не установлена. Установите её в разделе «Распознавание»."); return; }
+        if (!checkSpeechSetup(asrEngine)) return;
         localVoice.stop(); releasePlayer();
         final EditText destination = composer;
         final String previous = composer.getText().toString();
         final String generation = asrEngine == 0 ? speechModels.active().getFileName().toString() : asrEngine == 3 ? "gigaam-v3" : "android-system";
         setRecordIcon(true); send.setEnabled(false); composer.setEnabled(false);
         final long diagnosticSttStarted=android.os.SystemClock.elapsedRealtime();DiagnosticLog.event(DiagnosticJournal.Event.MANUAL_STT_BEGIN,asrEngine);
+        final long liveId = ++liveRequestId;
+        final String liveEngine = asrEngine == 0 ? "Vosk" : asrEngine == 3 ? "GigaAM" : "Android";
+        liveRequest.begin(liveId, LiveBarState.Stage.PREPARING, liveEngine, diagnosticSttStarted);
         OfflineSpeechEngine.Listener recognition = new OfflineSpeechEngine.Listener() {
+            public void captureEvent(DiagnosticJournal.Event event, long value) {
+                if (event == DiagnosticJournal.Event.TURN_PCM_FIRST_MS)
+                    onUi(() -> liveRequest.update(liveId, LiveBarState.Stage.LISTENING, liveEngine));
+            }
+            public void gigaStage(GigaAmSpeechEngine.Stage stage,long value) {
+                if (stage == GigaAmSpeechEngine.Stage.SUBMITTED)
+                    liveRequest.update(liveId, LiveBarState.Stage.RECOGNIZING, liveEngine);
+            }
             public void ready(Runnable startMicrophone){
                 if(!resumed||composer!=destination)return;
-                if(!settings.preferences.getBoolean("assistant_listening_prompt",true)){startMicrophone.run();return;}
+                if(!settings.preferences.getBoolean("assistant_listening_prompt",true)){
+                    AudioRouteManager.afterOutputTail(pingHandler, () -> { if(resumed&&composer==destination)startMicrophone.run(); });
+                    return;
+                }
                 java.util.concurrent.atomic.AtomicBoolean once=new java.util.concurrent.atomic.AtomicBoolean();
-                Runnable begin=()->{if(!destroyed&&resumed&&composer==destination&&once.compareAndSet(false,true)){localVoice.stop();pingHandler.postDelayed(startMicrophone,160);}};
+                Runnable begin=()->{if(!destroyed&&resumed&&composer==destination&&once.compareAndSet(false,true)){
+                    localVoice.stop();
+                    AudioRouteManager.afterOutputTail(pingHandler, () -> { if(resumed&&composer==destination)startMicrophone.run(); });
+                }};
                 localVoice.speakCompleted("Слушаю",begin);pingHandler.postDelayed(begin,5000);
             }
             public void state(String message) { note(message);logoState(message.contains("Распознаю")?NeonVoiceView.Mode.PROCESSING:NeonVoiceView.Mode.LISTENING); }
             public void partial(String text) { note("Слышу: " + text); }
             public void result(String text) {
+                liveRequest.finish(liveId);
                 DiagnosticLog.event(DiagnosticJournal.Event.MANUAL_STT_RESULT,text.isEmpty()?0:1);DiagnosticLog.event(DiagnosticJournal.Event.MANUAL_STT_MS,android.os.SystemClock.elapsedRealtime()-diagnosticSttStarted);
                 if (!resumed || !localMode || composer != destination) return;
                 VoiceDiagnostics.stt(-1, asrEngine == 0 ? "Vosk" : asrEngine == 3 ? "GigaAM" : "Android", text.isEmpty() ? "пустой результат" : "готово", !text.isEmpty(), 0);
@@ -1398,7 +1702,8 @@ public final class MainActivity extends Activity {
                 if (previous.trim().isEmpty() && settings.preferences.getBoolean("voice_commands", true) && PhoneCommands.parse(text, true) != null) send();
             }
             public void error(String message) { DiagnosticLog.event(DiagnosticJournal.Event.MANUAL_STT_ERROR,0);VoiceDiagnostics.stt(-1, asrEngine == 0 ? "Vosk" : asrEngine == 3 ? "GigaAM" : "Android", "ошибка распознавания", false, 0); note(message); }
-            public void finished() { DiagnosticLog.event(DiagnosticJournal.Event.MANUAL_STT_END,0);releaseManualWake();if(!chatting.get())logoState(NeonVoiceView.Mode.IDLE);if (record != null) setRecordIcon(false); if (composer != null && localReady) composer.setEnabled(true); if (send != null) send.setEnabled(localReady && !chatting.get()); }
+            public void finished() {
+                liveRequest.finish(liveId); DiagnosticLog.event(DiagnosticJournal.Event.MANUAL_STT_END,0);releaseManualWake();if(!chatting.get())logoState(NeonVoiceView.Mode.IDLE);if (record != null) setRecordIcon(false); if (composer != null && localReady) composer.setEnabled(true); if (send != null) send.setEnabled(localReady && !chatting.get()); }
         };
         startSelectedSpeech(asrEngine, recognition);
     }
@@ -1410,22 +1715,37 @@ public final class MainActivity extends Activity {
     }
     private void beginRecording() {
         if (destroyed || localMode || profile == null || !page.equals("chat")) return;
+        if (AudioRouteManager.microphoneUnavailable(this)
+                || (remoteCapture=VoiceTelemetry.reserveCapture(VoiceTelemetry.PC,android.os.SystemClock.elapsedRealtime()))==null) {
+            note("Микрофон занят или звук ещё воспроизводится.");
+            return;
+        }
         try {
             recording = File.createTempFile("wiley-record-", ".m4a", getCacheDir());
             recorder = new MediaRecorder(); recorder.setAudioSource(MediaRecorder.AudioSource.MIC); recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
             recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC); recorder.setAudioSamplingRate(16000); recorder.setAudioEncodingBitRate(64000);
             recorder.setOutputFile(recording.getAbsolutePath()); recorder.setMaxDuration(60000); recorder.setOnInfoListener((r, what, extra) -> { if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED) finishRecording(); });
-            recorder.prepare(); recorder.start(); setRecordIcon(true); note("Запись… Нажмите ■, чтобы завершить");
-        } catch (Exception e) { if (recorder != null) recorder.release(); recorder = null; if (recording != null) recording.delete(); recording = null; error("Не удалось начать запись. Проверьте микрофон."); }
+            recorder.prepare(); recorder.start();
+            remoteCapture.started();
+            remoteCaptureWatch=AudioRouteManager.watchCapture(this,remoteCapture,null,()->{
+                discardRecording(); setRecordIcon(false); note("Запись прервана из-за звонка или смены микрофона.");
+            });
+            setRecordIcon(true); note("Запись… Нажмите ■, чтобы завершить");
+        } catch (Exception e) { discardRecording(); error("Не удалось начать запись. Проверьте микрофон."); }
+    }
+    private void releaseRemoteCapture() {
+        if (remoteCaptureWatch != null) { remoteCaptureWatch.close(); remoteCaptureWatch=null; }
+        if (remoteCapture != null) { remoteCapture.close(); remoteCapture=null; }
     }
     private void discardRecording() {
         if (recorder != null) { try { recorder.stop(); } catch (RuntimeException ignored) {} recorder.release(); recorder = null; }
+        releaseRemoteCapture();
         if (recording != null) { recording.delete(); recording = null; }
     }
     private void finishRecording() {
         if (recorder == null) return;
-        try { recorder.stop(); } catch (RuntimeException e) { recorder.release(); recorder = null; if (recording != null) recording.delete(); recording = null; setRecordIcon(false); note("Запись слишком короткая"); return; }
-        recorder.release(); recorder = null; setRecordIcon(false); note("Распознаю речь на компьютере…");
+        try { recorder.stop(); } catch (RuntimeException e) { discardRecording(); setRecordIcon(false); note("Запись слишком короткая"); return; }
+        recorder.release(); recorder = null; releaseRemoteCapture(); setRecordIcon(false); note("Распознаю речь на компьютере…");
         File file = recording; recording = null;
         final EditText destination = composer;
         background(() -> {
@@ -1442,18 +1762,28 @@ public final class MainActivity extends Activity {
             finally { file.delete(); }
         });
     }
-    private void speak(String value) {
+    private void speak(String value,long speechEpoch) {
         try {
             byte[] audio = jsonRequest("/voice/synthesize", "POST", new JSONObject().put("text", value));
             File file = File.createTempFile("wiley-answer-", ".audio", getCacheDir()); Files.write(file.toPath(), audio);
-            onUi(() -> {
+            runOnUiThread(() -> {
+                if(destroyed||!resumed||!page.equals("chat")||chatSpeechEpoch!=speechEpoch){file.delete();return;}
                 releasePlayer(); playback = file;
-                try { player = new MediaPlayer(); player.setDataSource(file.getAbsolutePath()); player.setOnCompletionListener(p -> releasePlayer()); player.setOnPreparedListener(MediaPlayer::start); player.prepareAsync(); }
-                catch (Exception e) { releasePlayer(); note("Не удалось воспроизвести ответ"); }
+                remoteOutput=VoiceOutput.request(this,"PC_TTS",()->{
+                    try {
+                        MediaPlayer media=new MediaPlayer(); player=media;
+                        media.setAudioAttributes(VoiceOutput.SPEECH);
+                        media.setDataSource(file.getAbsolutePath());
+                        media.setOnCompletionListener(p -> { if (p==player) releasePlayer(); });
+                        media.setOnErrorListener((p,what,extra)->{ if(p==player)releasePlayer();return true; });
+                        media.setOnPreparedListener(p -> { if (p==player) p.start(); });media.prepareAsync();
+                    } catch (Exception e) { releasePlayer(); note("Не удалось воспроизвести ответ"); }
+                },reason->{releasePlayer();note("Озвучка прервана или аудиовыход занят.");});
+                updateChatStop();
             });
         } catch (Exception e) { onUi(() -> note("Не удалось озвучить ответ: " + e.getMessage())); }
     }
-    private void releasePlayer() { if (player != null) { player.release(); player = null; } if (playback != null) { playback.delete(); playback = null; } }
+    private void releasePlayer() { if (player != null) { player.release(); player = null; } if(remoteOutput!=null){remoteOutput.close();remoteOutput=null;} if (playback != null) { playback.delete(); playback = null; } if(localVoice!=null)updateChatStop(); }
 
     private void showItems(boolean tasks) {
         if (localMode || profile == null) { note("Задачи и заметки доступны в режиме ПК"); return; }

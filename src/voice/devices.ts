@@ -19,14 +19,17 @@ export function microphoneError(error: unknown): Error {
     if (error.name === "NotAllowedError")
       return new Error(
         "Нет доступа к микрофону. Разрешите его в настройках Windows.",
+        { cause: error },
       );
     if (["NotFoundError", "OverconstrainedError"].includes(error.name))
       return new Error(
         "Выбранный микрофон недоступен. Подключите его или выберите другой в настройках звука.",
+        { cause: error },
       );
     if (error.name === "NotReadableError")
       return new Error(
         "Не удалось открыть микрофон. Проверьте, не занят ли он другим приложением.",
+        { cause: error },
       );
   }
   return error instanceof Error

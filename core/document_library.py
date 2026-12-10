@@ -1,5 +1,6 @@
 """Scoped document library and derived local text index. No model calls."""
 from datetime import datetime, timezone
+import hashlib
 import re
 import unicodedata
 import uuid
@@ -101,7 +102,24 @@ class Library:
     def read(self, item_id, offset=0, limit=12000):
         item, = self.selected([item_id])
         text = item.pop("content")
-        return {"document": item | {"characters": len(text)}, "text": text[offset:offset + limit], "offset": offset, "total": len(text)}
+        return {"document": item | {"characters": len(text)}, "digest": hashlib.sha256(text.encode()).hexdigest(),
+                "text": text[offset:offset + limit], "offset": offset, "total": len(text)}
+
+    def replace_text(self, item_id, expected, name, content):
+        if not content.strip() or len(content) > 1_000_000:
+            raise ValueError("Нужен текст до миллиона символов")
+        where, args = self.visible()
+        with self.store.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.check_chat(db)
+            row = db.execute(f"SELECT d.* FROM document_library d WHERE d.id=? AND {where}", (item_id,*args)).fetchone()
+            if not row or row["name"] != name:
+                raise ValueError("Выберите новую версию того же файла в этом чате или проекте")
+            if hashlib.sha256(row["content"].encode()).hexdigest() != expected:
+                raise ValueError("Документ изменился. Откройте свежий предпросмотр")
+            table = "documents" if row["scope"] == "chat" else "project_documents"
+            db.execute(f"UPDATE {table} SET content=? WHERE id=?", (content,item_id))
+        return {"id": item_id, "characters": len(content)}
 
     def add(self, name, content, scope="chat"):
         if not 1 <= len(name) <= 4096 or not content.strip() or len(content) > 1_000_000:

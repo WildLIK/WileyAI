@@ -129,7 +129,11 @@ def test_stt_cancellation_retains_ownership_of_native_job_and_prevents_duplicate
 def test_diagnostic_timings_separate_llm_and_local_command_without_extra_actions(tmp_path, monkeypatch):
     calls = []
     async def reply(*args, **kwargs):
-        calls.append(1); await asyncio.sleep(.01); yield "Всё хорошо."
+        calls.append(1)
+        # Windows' default event loop has a 15.625 ms clock tick. A 10 ms
+        # timer could be dispatched in its first iteration, before it elapsed.
+        await asyncio.sleep(.05)
+        yield "Всё хорошо."
     monkeypatch.setattr("core.providers.chat", reply)
     app = create_app(tmp_path, "endpoint-test-token-0123456789")
     app.state.store.patch_settings({"voice_diagnostics": True})

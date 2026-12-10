@@ -2,6 +2,7 @@ package ru.wildlik.wileyai.mobile;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.media.AudioRecord;
@@ -10,8 +11,12 @@ import android.media.MediaRecorder;
 import android.media.audiofx.AcousticEchoCanceler;
 import android.media.audiofx.NoiseSuppressor;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import java.util.List;
+import java.util.Arrays;
 
 /**
  * Manages hardware AEC, NoiseSuppressor, Bluetooth SCO / communication routing, and mic contention checks.
@@ -111,25 +116,156 @@ final class AudioRouteManager {
     }
 
     /** Returns true when another app or telephony call holds the microphone/voice call mode. */
+    static boolean clientSilenced(AudioRecord record) {
+        if (record == null || Build.VERSION.SDK_INT < 29) return false;
+        try {
+            AudioRecordingConfiguration configuration = record.getActiveRecordingConfiguration();
+            return configuration != null && configuration.isClientSilenced();
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
+
     static boolean othersNeedMic(Context context) {
         AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
         if (am == null) return false;
         int mode = am.getMode();
-        if (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_RINGTONE) {
-            return true;
+        // WileyAI never sets the global communication mode. It belongs to Android or another app.
+        return mode == AudioManager.MODE_RINGTONE || mode == AudioManager.MODE_IN_CALL
+                || mode == AudioManager.MODE_IN_COMMUNICATION || mode == AudioManager.MODE_CALL_SCREENING
+                || mode == AudioManager.MODE_CALL_REDIRECT || mode == AudioManager.MODE_COMMUNICATION_REDIRECT;
+    }
+
+    static boolean microphoneUnavailable(Context context) {
+        AudioManager audio = context.getSystemService(AudioManager.class);
+        return audio != null && (audio.isMicrophoneMute() || othersNeedMic(context));
+    }
+    static void afterOutputTail(Handler handler, Runnable resume) {
+        long delay = VoiceTelemetry.captureDelay(SystemClock.elapsedRealtime());
+        if (delay == 0) resume.run();
+        else handler.postDelayed(() -> afterOutputTail(handler,resume),delay);
+    }
+
+    /** Listener lifetime is limited to a service, active recorder or playback request. */
+    static final class Watch implements AutoCloseable {
+        private final AudioManager audio;
+        private final Handler main = new Handler(Looper.getMainLooper());
+        private final Runnable change;
+        private volatile boolean closed;
+        private boolean devicesRegistered, modeRegistered;
+        private final AudioDeviceCallback devices = new AudioDeviceCallback() {
+            @Override public void onAudioDevicesAdded(AudioDeviceInfo[] added) { refresh(); }
+            @Override public void onAudioDevicesRemoved(AudioDeviceInfo[] removed) { refresh(); }
+        };
+        private final Runnable fallback = new Runnable() {
+            @Override public void run() {
+                if (closed) return;
+                refresh();
+                if (!closed) main.postDelayed(this, 500);
+            }
+        };
+        private Object modeListener;
+
+        Watch(Context context, Runnable change) {
+            audio = context.getSystemService(AudioManager.class);
+            this.change = change;
+            if (audio == null) return;
+            // Registration and removal share main even when capture is prepared by a worker.
+            main.post(this::register);
         }
-        if (Build.VERSION.SDK_INT >= 29) {
+
+        private void register() {
+            if (closed) return;
             try {
-                List<AudioRecordingConfiguration> active = am.getActiveRecordingConfigurations();
-                for (AudioRecordingConfiguration cfg : active) {
-                    int src = cfg.getClientAudioSource();
-                    if (src == MediaRecorder.AudioSource.VOICE_COMMUNICATION && mode == AudioManager.MODE_IN_COMMUNICATION) {
-                        return true;
-                    }
+                audio.registerAudioDeviceCallback(devices, main);
+                devicesRegistered = true;
+            } catch (RuntimeException unavailable) {
+                Log.i(TAG, "device_callback_unavailable");
+            }
+            if (Build.VERSION.SDK_INT >= 31) {
+                try {
+                    AudioManager.OnModeChangedListener listener = newMode -> refresh();
+                    audio.addOnModeChangedListener(main::post, listener);
+                    modeListener = listener;
+                    modeRegistered = true;
+                } catch (RuntimeException unavailable) {
+                    Log.i(TAG, "mode_callback_unavailable");
                 }
-            } catch (RuntimeException ignored) {}
+            }
+            main.post(fallback);
         }
-        return false;
+
+        private void refresh() { if (!closed) change.run(); }
+
+        @Override public void close() {
+            closed = true;
+            main.removeCallbacks(fallback);
+            main.post(() -> {
+                if (devicesRegistered) {
+                    devicesRegistered = false;
+                    try { audio.unregisterAudioDeviceCallback(devices); }
+                    catch (RuntimeException unavailable) { Log.i(TAG, "device_callback_release_unavailable"); }
+                }
+                if (Build.VERSION.SDK_INT >= 31 && modeRegistered) {
+                    modeRegistered = false;
+                    try { audio.removeOnModeChangedListener((AudioManager.OnModeChangedListener) modeListener); }
+                    catch (RuntimeException unavailable) { Log.i(TAG, "mode_callback_release_unavailable"); }
+                }
+            });
+        }
+    }
+
+    static int[] topology(Context context) {
+        AudioManager audio = context.getSystemService(AudioManager.class);
+        if (audio == null) return new int[0];
+        return Arrays.stream(audio.getDevices(AudioManager.GET_DEVICES_INPUTS | AudioManager.GET_DEVICES_OUTPUTS))
+                .filter(device -> switch (device.getType()) {
+                    case AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                         AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                         AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_USB_HEADSET -> true;
+                    case AudioDeviceInfo.TYPE_BUILTIN_MIC, AudioDeviceInfo.TYPE_USB_DEVICE,
+                         AudioDeviceInfo.TYPE_USB_ACCESSORY -> device.isSource();
+                    default -> false;
+                })
+                .mapToInt(AudioDeviceInfo::getId).sorted().toArray();
+    }
+
+    static boolean hasBluetoothOutput(AudioManager audio) {
+        return Arrays.stream(audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)).anyMatch(device ->
+                device.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                        || device.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                        || device.getType() == AudioDeviceInfo.TYPE_BLE_HEADSET);
+    }
+
+    static Watch watchCapture(Context context, VoiceTelemetry.Capture lease, AudioRecord record, Runnable interrupt) {
+        int[] initial = topology(context);
+        int[] input = {0};
+        return new Watch(context, () -> {
+            if (!lease.current()) return;
+            int previous = input[0];
+            int now = routedInput(record);
+            if (now != 0) input[0] = now;
+            if (previous == 0 && now != 0)
+                Log.i(TAG, "capture owner=" + VoiceTelemetry.micOwner() + " route=" + describeMicRoute(record));
+            String reason = microphoneUnavailable(context) ? "SYSTEM_MIC_UNAVAILABLE"
+                    : clientSilenced(record) ? "CLIENT_SILENCED"
+                    : !Arrays.equals(initial, topology(context)) || (previous != 0 && now != 0 && previous != now)
+                        ? "ROUTE_CHANGED" : "";
+            if (!reason.isEmpty()) {
+                Log.i(TAG, "capture_interrupted owner=" + VoiceTelemetry.micOwner() + " reason=" + reason
+                        + " route=" + describeMicRoute(record));
+                interrupt.run();
+            }
+        });
+    }
+
+    static int routedInput(AudioRecord record) {
+        try {
+            AudioDeviceInfo device = record == null ? null : record.getRoutedDevice();
+            return device == null ? 0 : device.getId();
+        } catch (RuntimeException unavailable) {
+            return 0;
+        }
     }
 
     /** Activates Bluetooth communication/SCO route if a BT headset is connected and BT SCO is enabled. */
@@ -167,6 +303,19 @@ final class AudioRouteManager {
             }
         }
         return false;
+    }
+
+    static boolean bluetoothRouteReady(Context context) {
+        if (Build.VERSION.SDK_INT < 31) return true;
+        AudioManager audio = context.getSystemService(AudioManager.class);
+        if (audio == null) return false;
+        try {
+            AudioDeviceInfo route = audio.getCommunicationDevice();
+            return route != null && (route.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                    || route.getType() == AudioDeviceInfo.TYPE_BLE_HEADSET);
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
     }
 
     static void releaseBluetoothRoute(Context context) {

@@ -8,6 +8,7 @@ import {
   AvatarActivity,
   avatarZoom,
   idleAvatar,
+  publishAvatarSignal,
 } from "../../src/avatarBehavior.ts";
 import { AvatarMotion } from "../../src/avatarMotion.ts";
 import { avatarPointer } from "../../src/avatarPointer.ts";
@@ -54,6 +55,34 @@ test("conversation energy grows with recent turns and settles without replaying 
   assert.ok(activity.value(6000) > first);
   assert.ok(activity.value(40000) < activity.value(6000));
   assert.equal(activity.value(70000), 0);
+});
+
+test("idle windows publish the reset once and stop sending avatar heartbeats", (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const phases: string[] = [];
+  const stop = publishAvatarSignal({ ...idleAvatar, phase: "listening" }, () => {
+    phases.push("listening");
+  });
+  t.mock.timers.tick(4000);
+  stop?.();
+  publishAvatarSignal(idleAvatar, () => phases.push("idle"));
+  t.mock.timers.tick(4000);
+
+  assert.deepEqual(phases, ["listening", "listening", "idle"]);
+});
+
+test("an idle pose keeps its lease while a cue or recent activity is visible", (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+
+  for (const signal of [{ ...idleAvatar, cue: "greeting" }, { ...idleAvatar, energy: 0.3 }]) {
+    const publish = t.mock.fn();
+    const stop = publishAvatarSignal(signal, publish);
+    t.mock.timers.tick(4000);
+    stop?.();
+    t.mock.timers.tick(4000);
+
+    assert.equal(publish.mock.callCount(), 2);
+  }
 });
 
 test("ordinary feelings vary without preset wording; negation and quoted text do not act as mood", () => {

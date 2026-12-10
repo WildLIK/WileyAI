@@ -2,6 +2,19 @@ const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("wiley", {
   connection: () => ipcRenderer.invoke("connection"),
+  restartSetupBackend: () => ipcRenderer.invoke("restart-setup-backend"),
+  storageInfo: () => ipcRenderer.invoke("storage-info"),
+  openStorage: (folder) => ipcRenderer.invoke("storage-open", folder),
+  clearStorageCache: () => ipcRenderer.invoke("storage-clear-cache"),
+  moveStorage: (resume) => ipcRenderer.invoke("storage-move", resume),
+  moveCategory: (name) => ipcRenderer.invoke("storage-category-move", name),
+  onStorageMove: (callback) => {
+    const listener = (_event, active) => callback(active);
+    ipcRenderer.on("storage-move-state", listener);
+    return () => ipcRenderer.removeListener("storage-move-state", listener);
+  },
+  onCoreReady: (callback) =>
+    ipcRenderer.on("core-ready", (_event, info) => callback(info)),
   windowActivity: () => ipcRenderer.invoke("window-activity"),
   onWindowActivity: (callback) => {
     const listener = (_event, state) => callback(state);
@@ -67,9 +80,12 @@ contextBridge.exposeInMainWorld("wiley", {
   startup: () => ipcRenderer.invoke("startup-get"),
   setStartup: (enabled) => ipcRenderer.invoke("startup-set", enabled),
   startOllama: () => ipcRenderer.invoke("start-ollama"),
+  openMicrophoneSettings: () => ipcRenderer.invoke("microphone-settings"),
+  openSoundSettings: () => ipcRenderer.invoke("sound-settings"),
   openUpdate: () => ipcRenderer.invoke("open-update"),
   installUpdate: () => ipcRenderer.invoke("install-update"),
-  saveFeedback: (description) => ipcRenderer.invoke("save-feedback", description),
+  saveFeedback: (description) =>
+    ipcRenderer.invoke("save-feedback", description),
   googleCalendarLogin: () => ipcRenderer.invoke("google-calendar-login"),
   chatgptLogin: (newAccount = false) =>
     ipcRenderer.invoke("chatgpt-login", newAccount),

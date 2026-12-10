@@ -13,7 +13,6 @@ import io
 import wave
 import time
 import uuid
-import hashlib
 import gc
 
 import httpx
@@ -98,6 +97,7 @@ class Voice:
         self.root = root
         self._clock = clock
         self.last_used = dict.fromkeys(("stt", "silero", "piper"), clock())
+        self.recent_uses = {}
         self.models: dict = {}
         self.prepare_lock = threading.Lock()
         self.lock = threading.Lock()
@@ -111,6 +111,7 @@ class Voice:
         self.cloud = CloudSpeech(root)
         self.openvoice = OpenVoice(root)
         self.synthesis_jobs: dict[str, threading.Event] = {}
+        self.setup_speech_phases: dict[str, str] = {}
         self.stopped: dict[str, float] = {}
         self.speech_id = None
         self.download_lock = threading.Lock()
@@ -128,12 +129,22 @@ class Voice:
             return gigaam.installed(self.root)
         return model in {"tiny", "base", "small"} and (self.root / "models/whisper" / model / "model.bin").is_file()
 
+    def _record_use(self, resource):
+        last, _ = self.recent_uses.get(resource, (None, None))
+        self.recent_uses[resource] = (self._clock(), last)
+
+    def reused_recently(self, resource):
+        last, previous = self.recent_uses.get(resource, (None, None))
+        return previous is not None and last - previous <= 90 and self._clock() - last <= 900
+
     @contextmanager
-    def _using(self, resource):
+    def _using(self, resource, *, inference=False):
         # Called under the resource lock. Idle time starts after native work,
         # including a slow cold load, has finished or failed.
         try:
             yield
+            if inference:
+                self._record_use(resource)
         finally:
             self.last_used[resource] = self._clock()
 
@@ -157,7 +168,7 @@ class Voice:
             self.models[model] = WhisperModel(str(folder), device="cpu", compute_type="int8", cpu_threads=threads)
 
     def transcribe(self, data: bytes, model: str, hint: str = "", quality: str = "accurate", environment: str = "normal", vocabulary=()) -> str:
-        with self.lock, self._using("stt"):
+        with self.lock, self._using("stt", inference=True):
             audio = pcm16k(data)
             if model != gigaam.MODEL_ID and audio is not None and not audio.any():
                 return RecognitionText("", "stt_no_signal")
@@ -196,18 +207,27 @@ class Voice:
                 if path:
                     Path(path).unlink(missing_ok=True)
 
-    def download(self, model: str):
+    def download(self, model: str, telemetry=None):
         if model == gigaam.MODEL_ID:
             if not self.available(model):
                 raise ValueError("Сначала установите компонент GigaAM ONNX в разделе «Модели → Компоненты» и перезапустите WileyAI.")
             with self.download_lock:
-                gigaam.download(self.root)
+                if telemetry:
+                    gigaam.download(self.root, progress=telemetry)
+                else:
+                    gigaam.download(self.root)
             return
         if not self.available():
             raise ValueError("Для Whisper сначала установите компонент в разделе «Модели → Компоненты»")
         from faster_whisper.utils import download_model
         folder = self.root / "models" / "whisper" / model
-        download_model(model, output_dir=str(folder))
+        with self.download_lock:
+            staging = folder if folder.exists() else folder.with_suffix(".download")
+            download_model(model, output_dir=str(staging))
+            if not all((staging / name).is_file() for name in ("model.bin", "config.json", "tokenizer.json")):
+                raise ValueError("Загрузка Whisper не завершена: отсутствуют файлы модели. Повторите загрузку.")
+            if staging != folder:
+                staging.replace(folder)
 
     def tts_available(self):
         return importlib.util.find_spec("torch") is not None
@@ -215,11 +235,15 @@ class Voice:
     def tts_installed(self, version="v5_ru"):
         return (self.root / "models" / "silero" / f"{version}.pt").is_file()
 
-    def _load_tts(self, version="v5_ru"):
+    def _load_tts(self, version="v5_ru", phase=None):
         if not self.tts_available() or not self.tts_installed(version):
             raise ValueError("Сначала установите Silero в категории «Озвучка»")
+        if phase:
+            phase("loading_runtime")
         import torch
         if self.tts_model is None or self.tts_version != version:
+            if phase:
+                phase("loading_weights")
             torch.set_num_threads(min(4, os.cpu_count() or 2))
             self.tts_model = torch.package.PackageImporter(str(self.root / "models" / "silero" / f"{version}.pt")).load_pickle("tts_models", "model")
             self.tts_model.to(torch.device("cpu"))
@@ -250,39 +274,27 @@ class Voice:
             with self.tts_lock, self._using("piper"):
                 self.piper.load(speaker)
 
-    def download_tts(self, version="v5_ru"):
+    def download_tts(self, version="v5_ru", progress=None, telemetry=None):
         if version not in {"v5_ru", "v5_6_ru"}:
             raise ValueError("Неизвестная версия Silero")
         if not self.tts_available():
             raise ValueError("Сначала установите компонент Silero / Torch CPU в разделе «Модели → Компоненты» и перезапустите WileyAI")
         with self.download_lock:
-            self._download_tts(version)
+            self._download_tts(version, progress, telemetry)
 
-    def _download_tts(self, version):
+    def _download_tts(self, version, progress=None, telemetry=None):
+        from .download_status import transfer
         target = self.root / "models" / "silero" / f"{version}.pt"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if target.is_file():
-            return
-        partial = target.with_suffix(".part")
-        try:
-            digest = hashlib.sha256()
-            size = 0
-            with httpx.stream("GET", f"https://models.silero.ai/models/tts/ru/{version}.pt", timeout=180, follow_redirects=True) as response:
-                response.raise_for_status()
-                with partial.open("wb") as file:
-                    for chunk in response.iter_bytes():
-                        size += len(chunk)
-                        if size > 200_000_000:
-                            raise ValueError("Файл Silero превышает ожидаемый размер")
-                        digest.update(chunk)
-                        file.write(chunk)
-            if digest.hexdigest() != SILERO_SHA256[version]:
-                raise ValueError("Контрольная сумма Silero не совпала. Повторите загрузку")
-            partial.replace(target)
-        finally:
-            partial.unlink(missing_ok=True)
+        def report(stage, done, total, host):
+            if telemetry:
+                telemetry(stage, done, total, target.name, host)
+            if progress and total:
+                progress(min(99, done * 100 // total))
+        with httpx.Client(timeout=180, follow_redirects=True) as client:
+            transfer(client, target, [f"https://models.silero.ai/models/tts/ru/{version}.pt"],
+                     size=None, digest=SILERO_SHA256[version], limit=200_000_000, report=report)
 
-    def synthesize(self, text: str, speaker: str, cancel=None, engine="silero") -> bytes:
+    def synthesize(self, text: str, speaker: str, cancel=None, engine="silero", phase=None) -> bytes:
         text = plain_speech(text)
         if engine != "piper": text = silero_numbers(text)
         version = "v5_6_ru" if engine == "silero_v5_6" else "v5_ru"
@@ -296,9 +308,13 @@ class Voice:
         try:
             check_cancelled(cancel)
             if engine == "piper":
+                if phase:
+                    phase("loading_weights")
                 model = self.piper.load(speaker)
             else:
-                self._load_tts(version)
+                self._load_tts(version, phase) if phase else self._load_tts(version)
+            if phase:
+                phase("synthesizing")
             parts = speech_chunks(text)
             if not parts:
                 raise ValueError("Нет текста для озвучки")
@@ -322,6 +338,7 @@ class Voice:
                 output.setsampwidth(2)
                 output.setframerate(rate)
                 output.writeframes(b"".join(pcm_parts))
+            self._record_use("piper" if engine == "piper" else "silero")
             return result.getvalue()
         finally:
             self.last_used["piper" if engine == "piper" else "silero"] = self._clock()
@@ -384,7 +401,9 @@ class Voice:
                     return None
                 held.callback(lock.release)
             now = self._clock()
-            expired = lambda key: idle_seconds is None or now - self.last_used[key] >= idle_seconds
+            def expired(key):
+                timeout = idle_seconds(key) if callable(idle_seconds) else idle_seconds
+                return timeout is None or now - self.last_used[key] >= timeout
             released = []
             if expired("stt"):
                 released.extend(gigaam.MODEL_NAME if name == gigaam.MODEL_ID else "Whisper " + name for name in self.models)
@@ -421,7 +440,7 @@ class Voice:
                 await asyncio.to_thread(gc.collect)
             return released
 
-    async def render(self, text: str, voice: str, engine: str, request_id: str | None = None, device: str = "auto", session_id: str | None = None, cloud_config=None, openvoice_voice=None) -> bytes:
+    async def render(self, text: str, voice: str, engine: str, request_id: str | None = None, device: str = "auto", session_id: str | None = None, cloud_config=None, openvoice_voice=None, phase=None) -> bytes:
         request_id = request_id or uuid.uuid4().hex
         if request_id in self.synthesis_jobs:
             raise ValueError("Озвучка с таким идентификатором уже выполняется")
@@ -455,10 +474,11 @@ class Voice:
                 if engine not in LOCAL_ENGINES:
                     raise ValueError("OpenVoice поддерживает основу Piper и Silero")
                 self.openvoice.validate(openvoice_voice)
+            args = (text, voice, cancel, engine) + ((phase,) if phase else ())
             if self.monitor:
-                audio = await asyncio.to_thread(self.monitor.call, "tts:" + engine, self.synthesize, text, voice, cancel, engine)
+                audio = await asyncio.to_thread(self.monitor.call, "tts:" + engine, self.synthesize, *args)
             else:
-                audio = await asyncio.to_thread(self.synthesize, text, voice, cancel, engine)
+                audio = await asyncio.to_thread(self.synthesize, *args)
             check_cancelled(cancel)
             if openvoice_voice is not None:
                 if self.monitor:

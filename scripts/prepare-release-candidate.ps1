@@ -26,6 +26,8 @@ function Assert-Passed([string]$phase) {
     if ($LASTEXITCODE -ne 0) { throw "$phase failed (exit $LASTEXITCODE)" }
 }
 
+& $python scripts/release-qa-emulator.py --cleanup-only
+Assert-Passed 'QA scratch cleanup'
 & $Gitleaks git --log-opts='--all' --redact=100 --no-banner --gitleaks-ignore-path '.gitleaksignore' .
 Assert-Passed 'Repository history secret scan'
 & npm.cmd run check

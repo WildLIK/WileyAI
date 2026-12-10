@@ -19,7 +19,7 @@ def lifecycle_probe(tmp_path_factory):
     java=str(binaries/'java.exe') if (binaries/'java.exe').exists() else shutil.which('java')
     if not java or not javac:pytest.skip('JDK 17 required')
     classes=tmp_path_factory.mktemp('android-c8')
-    files=[SOURCE/'LocalModelSession.java',SOURCE/'LocalLlm.java',ROOT/'tests/android/LocalModelSessionProbe.java',ROOT/'tests/android/LocalLlmUiProbe.java',*sorted((ROOT/'tests/android/c8stubs').rglob('*.java'))]
+    files=[SOURCE/'LocalModelSession.java',SOURCE/'LocalLlm.java',SOURCE/'LiveBarState.java',SOURCE/'ProviderStatus.java',ROOT/'tests/android/LocalModelSessionProbe.java',ROOT/'tests/android/LocalLlmUiProbe.java',*sorted((ROOT/'tests/android/c8stubs').rglob('*.java'))]
     result=subprocess.run([javac,'-encoding','UTF-8','-d',str(classes),*map(str,files)],capture_output=True,text=True,timeout=30)
     assert result.returncode==0,result.stdout+result.stderr
     return java,classes

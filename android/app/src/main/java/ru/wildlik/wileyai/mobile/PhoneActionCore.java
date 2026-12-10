@@ -16,12 +16,21 @@ final class PhoneActionCore {
     static void execute(Context context, PhoneCommands.Action action, String request, java.util.function.Consumer<android.content.Intent> launch, java.util.function.BooleanSupplier active, PhoneActionReply reply) {
         try {
             if (action.kind.equals("info")) {
-                if (action.value.equals("time")) reply.accept("Сейчас " + java.time.ZonedDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm", new Locale("ru"))) + " по времени телефона.");
+                if (action.value.equals("time")) {String time="Сейчас " + java.time.ZonedDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm", new Locale("ru"))) + " по времени телефона.";reply.confirmed(time,time);}
                 else if (action.value.equals("date")) reply.accept("Сегодня " + java.time.LocalDate.now().format(java.time.format.DateTimeFormatter.ofPattern("EEEE, d MMMM yyyy", new Locale("ru"))) + ".");
                 else { android.os.BatteryManager battery = (android.os.BatteryManager)context.getSystemService(Context.BATTERY_SERVICE); int percent = battery.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY); reply.accept(percent >= 0 && percent <= 100 ? "Заряд батареи: " + percent + "%." : "Android не сообщил уровень заряда батареи."); }
                 return;
             }
             if (action.kind.equals("volume")) {
+                if (MediaSessions.enabled(context)) {
+                    String named = MediaCommands.volumeTarget(PhoneCommands.cleanRequest(request));
+                    if (!named.isEmpty()) {
+                        if (action.value.equals("up") || action.value.equals("down"))
+                            PlayerControl.execute(context,new PhoneCommands.Action("media","volume:"+action.value,named),request,launch,active,reply);
+                        else reply.accept("Для отдельного плеера скажите «тише» или «громче». Чтобы задать процент общей громкости, не называйте плеер.");
+                        return;
+                    }
+                }
                 AudioManager audio = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
                 int max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
                 int current = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
@@ -38,7 +47,7 @@ final class PhoneActionCore {
                 int actual = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
                 if (actual != value && !action.value.equals("status")) { reply.accept("Android не применил запрошенную громкость. Сейчас: " + Math.round(actual * 100f / Math.max(1, max)) + "%. Проверьте ограничение громкости и устройство вывода."); return; }
                 String description = volumeDescription(actual,max);
-                reply.result(description, MediaSpeech.volume(action.value, current, actual, description)); return;
+                reply.confirmed(description, MediaSpeech.volume(action.value, current, actual, description)); return;
             }
             if (action.kind.equals("media")) { PlayerControl.execute(context,action,request,launch,active,reply); return; }
             reply.accept("Эта команда не поддерживается");

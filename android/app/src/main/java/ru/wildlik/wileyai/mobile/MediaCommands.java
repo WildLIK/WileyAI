@@ -7,7 +7,47 @@ import java.util.regex.*;
 public final class MediaCommands {
     private static final String VIDEO = "(?:ютуб(?:е|а)?|ютюб(?:е|а)?|youtube|ютуб ревансед|youtube revanced|ревансед)";
     private static final String MUSIC = "(?:кион(?: музык[аеуы])?|мтс музык[аеуы]|музык[аеуы]|плеер[ае]?)";
+    private static final Pattern NAMED_SUFFIX = Pattern.compile("(?iu)^(.+?) (в|на) ([\\p{L}\\p{N}][\\p{L}\\p{N} ._+-]{0,63})$");
+    private static final Pattern NAMED_ALIAS = Pattern.compile("(?iu)(?:яндекс[ .-]+музык[аеуы]|мтс музык[аеуы]|кион(?: музык[аеуы])?|ютуб ревансед|youtube revanced|ревансед)");
+
     static PhoneCommands.Action parse(String input) {
+        PhoneCommands.Action parsed = roleCommand(input);
+        if (parsed != null) return parsed;
+        Matcher suffix = NAMED_SUFFIX.matcher(input.trim());
+        if (!suffix.matches() || suffix.group(3).matches("(?iu).*(?: в | на ).*")) return null;
+        String name = suffix.group(3).trim();
+        if (name.matches("(?iu)"+VIDEO+"|"+MUSIC+"|телефоне|смартфоне|компьютере|пк")) return null;
+        String base = suffix.group(1);
+        PhoneCommands.Action command = roleCommand(base);
+        if (command != null && command.target.isEmpty() && command.kind.equals("media"))
+            return action(command.value,"app:"+name);
+        if (suffix.group(2).equalsIgnoreCase("в") && base.matches("(?iu)(?:(?:сделай )?(?:звук )?(?:по)?(?:тише|громче)|(?:убавь|прибавь) громкость)"))
+            return action(base.matches("(?iu).*(?:тише|убавь).*")?"volume:down":"volume:up","app:"+name);
+        return null;
+    }
+
+    /** Existing role commands keep their contract. R04 can resolve an explicitly spoken alias. */
+    static String namedPlayer(String input) {
+        String text=input.trim().replaceFirst("(?iu) на (?:телефоне|смартфоне)[.!? ]*$","").replaceFirst("[.!? ]+$","");
+        Matcher name=NAMED_ALIAS.matcher(text);
+        while(name.find()){
+            String prefix=text.substring(0,name.start()), suffix=text.substring(name.end());
+            if((prefix.isEmpty() && suffix.matches("[,: ].*")) ||
+                    (prefix.matches("(?iu).+ (?:в|на) ") && suffix.isEmpty()) ||
+                    (prefix.matches("(?iu)(?:останови|продолжи|поставь|включи|запусти) ") && suffix.matches("(?iu)(?: на паузу)?")))
+                return name.group().replaceFirst("(?iu)^яндекс[ .-]+","Яндекс ");
+        }
+        return "";
+    }
+
+    static String volumeTarget(String input) {
+        String name=namedPlayer(input);
+        if(!name.isEmpty()) return "app:"+name;
+        String text=input.trim().replaceFirst("(?iu) на (?:телефоне|смартфоне)[.!? ]*$","").replaceFirst("[.!? ]+$","");
+        return text.matches("(?iu)(?:"+VIDEO+"[,: ].+|.+ (?:в|на) "+VIDEO+")") ? "youtube" : "";
+    }
+
+    private static PhoneCommands.Action roleCommand(String input) {
         String text = input.trim(), target = "";
         Matcher prefix = Pattern.compile("^("+VIDEO+"|"+MUSIC+")[,: ]+(.+)$", Pattern.CASE_INSENSITIVE|Pattern.UNICODE_CASE).matcher(text);
         if (prefix.matches()) { target = target(prefix.group(1)); text = prefix.group(2).trim(); }
@@ -37,6 +77,7 @@ public final class MediaCommands {
         if (value.matches("(?:(?:включи(?:ть)?|переключи(?:ть)? на|поставь|покажи) )?(?:предыдущий (?:трек|трэк|ролик)|предыдущ(?:ая|ую) песн(?:я|ю)|предыдущее видео)")) return action("previous",target);
         String statusRequest=value.replaceFirst("(?:,? подробно| с подробностями)$", "");
         if (statusRequest.matches("что (?:сейчас )?(?:играет|воспроизводится)|какая (?:сейчас )?(?:песня|музыка)(?: играет)?|что за (?:песня|трек)|какое (?:сейчас )?видео(?: играет)?|состояние плеера")) return action("status",target);
+        if (value.matches("какой (?:сейчас )?(?:активный )?(?:плеер|проигрыватель)(?: сейчас| играет)?|в каком (?:плеере|проигрывателе) (?:сейчас )?играет")) return action("player",target);
         if (value.matches("(?:начни|начать|включи|включить|перемотай|перемотать)(?: трек| песню| видео| ролик)? (?:сначала|на начало)|в начало")) return action("position:0",target);
         Matcher seek = Pattern.compile("^(?:перемотай|перемотать|промотай|промотать)(?: музыку| видео| трек| ролик)?(?: (вперед|назад))? на (.+?)(?: (вперед|назад))?$").matcher(value);
         if (seek.matches()) {

@@ -27,6 +27,35 @@ class FakeCapture implements Capture {
 }
 const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
 
+test("capture visibility starts after nonempty PCM and retired capture cannot revive it", async (testContext) => {
+  const capture = new FakeCapture();
+  const activity: boolean[] = [];
+  const session = new Conversation({
+    capture,
+    prepare: async () => {},
+    onTurn: async () => {},
+    onPhase: () => {},
+    onError: (error) => { throw error; },
+    onPcmActivity: (active) => activity.push(active),
+  });
+  testContext.after(() => session.stop());
+  await session.start();
+  const retired = capture.receive!;
+  retired(new Float32Array());
+  assert.deepEqual(activity, []);
+  capture.push(10, 0);
+  assert.deepEqual(activity, [true]);
+  await session.stop();
+  assert.deepEqual(activity, [true, false]);
+  await session.start();
+  retired(new Float32Array(320));
+  assert.deepEqual(activity, [true, false]);
+  capture.push(2, 0);
+  assert.deepEqual(activity, [true, false, true]);
+  await session.stop();
+  assert.deepEqual(activity, [true, false, true, false]);
+});
+
 test("neural barge-in ignores rejected playback and dispatches one verified new phrase", async () => {
   const capture = new FakeCapture(); const heard: (string | undefined)[] = []; let checks = 0;
   const session = new Conversation({ capture, cooldownMs: 0, prepare: async () => {}, onPhase: () => {}, onError: (error) => { throw error; },

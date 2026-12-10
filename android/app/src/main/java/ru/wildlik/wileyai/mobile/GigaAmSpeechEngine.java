@@ -60,10 +60,14 @@ final class GigaAmSpeechEngine {
         AudioRecord recorder = null;
         AudioRouteManager.EffectsSession effects = null;
         VoiceTelemetry.Capture capture = null;
+        AudioRouteManager.Watch captureWatch = null;
         GigaAmSileroVad silero = null;
         PcmRingBuffer sileroPreRoll = null;
         EnergyVad vad = new EnergyVad(source != null ? 120 : 300);
         long startedAt=SystemClock.elapsedRealtime(),frames=0,sampleCount=0;
+        long captureBegan=0,captureEnded=0,backgroundSamples=0,measuredSamples=0;
+        double energy=0,backgroundEnergy=0;
+        int captureReason=5;
         String reason="unknown", vadBackend="energy";
         android.util.Log.i("WileyVoice","session_started id="+ticket+" engine=gigaam source="+(source==null?"microphone":"handoff"));
         try {
@@ -83,24 +87,42 @@ final class GigaAmSpeechEngine {
                 }
             }
             if (source == null) {
+            CountDownLatch prompt = new CountDownLatch(1);
+            post(ticket, () -> listener.ready(prompt::countDown));
+            long promptDeadline = SystemClock.elapsedRealtime() + 6500;
+            while (!cancelled && !finishing && !prompt.await(50, TimeUnit.MILLISECONDS)) {
+                if (SystemClock.elapsedRealtime() >= promptDeadline)
+                    throw new IllegalStateException("Не удалось завершить голосовую подсказку");
+            }
+            if (cancelled || finishing) { if (!cancelled) recognized[0] = ""; return; }
+            if (AudioRouteManager.microphoneUnavailable(context)
+                    || (capture=VoiceTelemetry.reserveCapture(VoiceTelemetry.GIGA,SystemClock.elapsedRealtime()))==null)
+                throw new IllegalStateException("Микрофон занят или звук ещё воспроизводится.");
             int minimum = AudioRecord.getMinBufferSize(GigaAmModel.SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
             if (minimum <= 0) throw new IllegalStateException("Аудиоформат недоступен");
-            recorder = new AudioRecord(AudioRouteManager.commandAudioSource(context), GigaAmModel.SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(minimum * 2, 8192));
+            int input=AudioRouteManager.commandAudioSource(context);
+            recorder = new AudioRecord(input, GigaAmModel.SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(minimum * 2, 8192));
             if (recorder.getState() != AudioRecord.STATE_INITIALIZED) throw new IllegalStateException("Микрофон недоступен");
             effects = AudioRouteManager.attachEffects(context, recorder, true);
+            listener.captureEvent(DiagnosticJournal.Event.TURN_MIC_SOURCE,input);
+            listener.captureEvent(DiagnosticJournal.Event.TURN_AUDIO_EFFECTS,(effects.aecAttached?1:0)|(effects.nsAttached?2:0));
             audio = recorder; recorder.startRecording();
             if (recorder.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) throw new IllegalStateException("Микрофон занят");
-            capture=VoiceTelemetry.captureOpened(VoiceTelemetry.GIGA);DiagnosticLog.event(DiagnosticJournal.Event.AUDIO_RECORD_COUNT,VoiceTelemetry.snapshot().captureCount());
+            capture.started();
+            captureWatch=AudioRouteManager.watchCapture(context,capture,recorder,()->{
+                if (ticket == session && busy.get() && !cancelled) {
+                    listener.error("Распознавание прервано из-за звонка или смены микрофона.");
+                    cancel();
+                }
+            });
+            DiagnosticLog.event(DiagnosticJournal.Event.AUDIO_RECORD_COUNT,VoiceTelemetry.snapshot().captureCount());
             }
             android.util.Log.i("WileyVoice",(source==null?"mic_opened":"pcm_source_ready")+" id="+ticket+" elapsed_ms="+(SystemClock.elapsedRealtime()-startedAt));
             post(ticket, () -> listener.state("Слушаю на телефоне · GigaAM · нажмите ■ для завершения"));
-            CountDownLatch prompt = new CountDownLatch(1);
-            if (source == null) post(ticket, () -> listener.ready(prompt::countDown)); // Manual sessions preserve their prompt.
-            else prompt.countDown(); // Captured command must not be discarded while speaking a prompt.
             short[] buffer = new short[silero != null ? GigaAmSileroVad.HOP : CHUNK];
-            long began = 0, promptBegan=SystemClock.elapsedRealtime();
+            long began = 0;
             java.util.ArrayDeque<short[]> preRoll=new java.util.ArrayDeque<>();
-            boolean dropped = true, speech = false, ended = false, announced = false;
+            boolean speech = false, ended = false, announced = false;
             long silenceSince = 0, speechStarted = 0, vadDiscarded = 0;
             int preRollSamples = 0;
             long lastLevel=0,lastSpeech=0; NeonWaveMath.LevelNormalizer visualLevel=new NeonWaveMath.LevelNormalizer(); VoiceSpectrum spectrum=listener.wantsSpectrum()?new VoiceSpectrum():null;
@@ -116,10 +138,14 @@ final class GigaAmSpeechEngine {
                 if (n <= 0) { if (finishing || cancelled) break; throw new IllegalStateException("Не удалось получить звук микрофона"); }
                 frames++;sampleCount+=n;
                 if(frames==1)android.util.Log.i("WileyVoice","pcm_received id="+ticket+" samples="+n);
-                if (prompt.getCount() == 0) dropped = false;
-                if (dropped) { if(SystemClock.elapsedRealtime()-promptBegan>6500)throw new IllegalStateException("Не удалось завершить голосовую подсказку"); continue; }
-                if(began==0){began=SystemClock.elapsedRealtime();android.util.Log.i("WileyVoice","listening_ready id="+ticket+" elapsed_ms="+(began-startedAt));post(ticket,()->listener.state("Говорите сейчас"));}
+                if(began==0){
+                    began=SystemClock.elapsedRealtime();captureBegan=began;
+                    listener.captureEvent(DiagnosticJournal.Event.TURN_PCM_FIRST_MS,began);
+                    android.util.Log.i("WileyVoice","listening_ready id="+ticket+" elapsed_ms="+(began-startedAt));post(ticket,()->listener.state("Говорите сейчас"));
+                }
                 vad.measure(buffer, n);
+                double blockEnergy=vad.current*vad.current*n;
+                measuredSamples+=n;energy+=blockEnergy;
                 boolean loud = false;
                 long now = SystemClock.elapsedRealtime();
                 long endpointClock = now;
@@ -143,12 +169,14 @@ final class GigaAmSpeechEngine {
                     }
                 }
                 if (silero == null) loud = vad.isSpeech(speech);
+                if(!speech&&!loud){backgroundSamples+=n;backgroundEnergy+=blockEnergy;}
                 if(now-lastLevel>=150){lastLevel=now;float level=visualLevel.observe(vad.current);float[] bands=spectrum==null?null:spectrum.analyze(buffer,n);post(ticket,()->{listener.level(level);if(bands!=null)listener.spectrum(bands);});}
                 if (loud) {
                     lastSpeech=now;
                     silenceSince = 0;
                     if (!speech) {
                         speech = true; speechStarted = endpointClock;
+                        listener.captureEvent(DiagnosticJournal.Event.TURN_VAD_START_MS,now);
                         if (sileroPreRoll != null) {
                             if (preRollSamples > 0) kept.add(sileroPreRoll.drain());
                             preRollSamples = 0;
@@ -174,6 +202,9 @@ final class GigaAmSpeechEngine {
                 } else {preRoll.addLast(trim(buffer,n));while(preRoll.size()>2)vadDiscarded+=preRoll.removeFirst().length;}
                 if (vadFailed) buffer = new short[CHUNK];
             }
+            captureEnded=SystemClock.elapsedRealtime();
+            captureReason=ended?1:finishing?3:2;
+            if(lastSpeech>0)listener.captureEvent(DiagnosticJournal.Event.TURN_VAD_END_MS,lastSpeech);
             if (silero != null) { silero.close(); silero = null; }
             stage(ticket,listener,Stage.ENDPOINT,SystemClock.elapsedRealtime());
             if (recorder != null) stop(recorder);
@@ -183,12 +214,23 @@ final class GigaAmSpeechEngine {
                 source.seal();
                 int remaining;
                 while (!cancelled && (remaining = source.read(buffer, 0)) > 0) {
+                    frames++;
                     sampleCount += remaining;
                     if (speech) kept.add(trim(buffer, remaining));
                     else vadDiscarded += remaining;
                 }
             }
             stage(ticket,listener,Stage.PCM_DRAINED,SystemClock.elapsedRealtime());
+            if (captureWatch != null) { captureWatch.close(); captureWatch=null; }
+            if (recorder != null) {
+                audio=null;
+                stop(recorder);
+                recorder.release();
+                recorder=null;
+                capture.close();
+                capture=null;
+                DiagnosticLog.event(DiagnosticJournal.Event.AUDIO_RECORD_COUNT,VoiceTelemetry.snapshot().captureCount());
+            }
             if (!speech) {
                 vadDiscarded += preRollSamples;
                 for (short[] chunk : preRoll) vadDiscarded += chunk.length;
@@ -235,6 +277,13 @@ final class GigaAmSpeechEngine {
             post(ticket, () -> listener.error(message != null && message.matches("(?s).*[А-Яа-яЁё].*") ? message : "Не удалось распознать речь через GigaAM. Проверьте микрофон или выберите другой распознаватель."));
         }
         finally {
+            listener.captureEvent(DiagnosticJournal.Event.TURN_PCM_BLOCKS,frames);
+            listener.captureEvent(DiagnosticJournal.Event.TURN_PCM_SAMPLES,sampleCount);
+            listener.captureEvent(DiagnosticJournal.Event.TURN_CAPTURE_MS,captureBegan==0?0:(captureEnded==0?SystemClock.elapsedRealtime():captureEnded)-captureBegan);
+            listener.captureEvent(DiagnosticJournal.Event.TURN_RMS,Math.round(Math.sqrt(energy/Math.max(1,measuredSamples))));
+            listener.captureEvent(DiagnosticJournal.Event.TURN_BACKGROUND_RMS,backgroundSamples==0?-1:Math.round(Math.sqrt(backgroundEnergy/backgroundSamples)));
+            listener.captureEvent(DiagnosticJournal.Event.TURN_STT_END_REASON,cancelled?4:reason.equals("stt_or_capture_error")?5:captureReason);
+            if (captureWatch != null) captureWatch.close();
             if (effects != null) effects.close();
             if (silero != null) silero.close();
             if (sileroPreRoll != null) sileroPreRoll.clear();

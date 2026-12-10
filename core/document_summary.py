@@ -92,7 +92,7 @@ def fully_visible(documents, sources):
     return True
 
 
-async def choose_mode(settings, documents, question, history):
+async def choose_mode(settings, documents, question, history, *, private_context_root=None):
     work = settings.model_copy(update={"response_tokens": 64, "temperature": 0})
     metadata = json.dumps([{"name": doc["name"][:100], "characters": len(doc["content"])} for doc in documents], ensure_ascii=False)
     request = "Прикреплённые файлы: " + metadata + "\nПоследняя просьба пользователя: " + question
@@ -106,7 +106,8 @@ async def choose_mode(settings, documents, question, history):
             break
         recent.insert(0, {"role": message["role"], "content": content})
         used += len(content)
-    result = await providers.structured(work, [{"role": "system", "content": MODE_PROMPT}, *recent, {"role": "user", "content": request}], MODE_SCHEMA)
+    options = {"private_context_root": private_context_root} if private_context_root is not None else {}
+    result = await providers.structured(work, [{"role": "system", "content": MODE_PROMPT}, *recent, {"role": "user", "content": request}], MODE_SCHEMA, **options)
     return parse_mode(result)
 
 
@@ -162,10 +163,11 @@ def parse_ids(raw, field, allowed, limit, *, empty=False):
     return ids
 
 
-async def select(settings, records, limit, prompt):
+async def select(settings, records, limit, prompt, *, private_context_root=None):
     allowed = [item["id"] for item in records]
     raw = await providers.structured(settings, [{"role": "system", "content": prompt},
-                    {"role": "user", "content": encoded(records)}], id_schema("ids", allowed, limit))
+                    {"role": "user", "content": encoded(records)}], id_schema("ids", allowed, limit),
+                    **({"private_context_root": private_context_root} if private_context_root is not None else {}))
     ids = parse_ids(raw, "ids", allowed, limit)
     return [item for item in records if item["id"] in ids]
 
@@ -177,7 +179,7 @@ def context_text(records, documents):
         for i, item in enumerate(records))
 
 
-async def prepare(settings, documents, final_budget):
+async def prepare(settings, documents, final_budget, *, private_context_root=None):
     """Map/reduce selects immutable original excerpts; no generated notes are propagated."""
     if final_budget < 700:
         raise ValueError("Для полного пересказа мало места в контексте. Уменьшите длину ответа или увеличьте контекст в настройках.")
@@ -192,7 +194,7 @@ async def prepare(settings, documents, final_budget):
             records.append({"id": len(records) + 1, "file": source, "offset": offset, "text": text})
         if len(records) > first:
             anchors.update((records[first]["id"], records[-1]["id"]))
-            if len(records) - first > 2 and final_budget >= 2000:
+            if len(records) - first > 2 and final_budget >= 2000 and len(documents) * 3 <= EVIDENCE:
                 anchors.add(records[-2]["id"])
     anchored = [record for record in records if record["id"] in anchors]
     if len(context_text(anchored, documents)) > final_budget:
@@ -205,7 +207,7 @@ async def prepare(settings, documents, final_budget):
         label = f"Читаю «{name}» · часть {index} из {len(plan)}"
         yield {"type": "progress", "phase": "reading", "current": index - 1, "total": len(plan), "text": label}
         try:
-            for record in await select(work, group, min(4, len(group)), READ_PROMPT):
+            for record in await select(work, group, min(4, len(group)), READ_PROMPT, private_context_root=private_context_root):
                 selected[record["id"]] = record
         except ValueError as error:
             raise ValueError("Модель не выбрала исходные отрывки. Полный пересказ не подготовлен; повторите запрос.") from error
@@ -216,7 +218,6 @@ async def prepare(settings, documents, final_budget):
     # the first/last source records are kept outside model ranking.
     body = [record for record in records if record["id"] not in anchors]
     space = final_budget - len(context_text(anchored, documents))
-    # Many files can bring more than 20 boundary anchors; then no extra buckets fit.
     slots = max(0, min(EVIDENCE - len(anchored), space // 350, len(body)))
     buckets = [[] for _ in range(slots)]
     for index, record in enumerate(body):
@@ -232,7 +233,7 @@ async def prepare(settings, documents, final_budget):
         while len(candidates) > 1:
             chosen = []
             for group in groups(candidates, size):
-                chosen.extend(await select(work, group, 1, MERGE_PROMPT))
+                chosen.extend(await select(work, group, 1, MERGE_PROMPT, private_context_root=private_context_root))
             if len(chosen) >= len(candidates):
                 raise ValueError("Не удалось уместить опорные отрывки. Увеличьте контекст или выберите меньше файлов.")
             candidates = chosen
@@ -251,11 +252,6 @@ async def prepare(settings, documents, final_budget):
     if len(context_text(notes, documents)) > final_budget:
         raise ValueError("Для опорных отрывков недостаточно контекста модели")
     yield {"type": "prepared", "text": context_text(notes, documents), "parts": len(plan), "evidence": notes}
-
-
-def evidence_limit(documents):
-    """Upper bound of prepared excerpts: chronology buckets or up to three anchors per file."""
-    return max(EVIDENCE, 3 * len(documents))
 
 
 def sections(count):
@@ -296,10 +292,11 @@ def parse_claims(raw, count):
     return result
 
 
-async def verified_answer(settings, question, context, evidence):
+async def verified_answer(settings, question, context, evidence, *, private_context_root=None):
+    options = {"private_context_root": private_context_root} if private_context_root is not None else {}
     work = settings.model_copy(update={"response_tokens": min(1024, providers.response_limit(settings)), "temperature": 0})
     raw = await providers.structured(work, [{"role": "system", "content": ANSWER_PROMPT},
-                    {"role": "user", "content": question + "\n" + context}], answer_schema(len(evidence)), max_chars=8192)
+                    {"role": "user", "content": question + "\n" + context}], answer_schema(len(evidence)), max_chars=8192, **options)
     claims = parse_claims(raw, len(evidence))
     if any(len({evidence[source - 1]["file"] for source in claim["sources"]}) > 1 for claim in claims):
         raise ValueError("Пересказ смешал сведения разных файлов в одном утверждении")
@@ -310,27 +307,28 @@ async def verified_answer(settings, question, context, evidence):
     for batch in groups(checks, budget):
         ids = [item["id"] for item in batch]
         raw = await providers.structured(check, [{"role": "system", "content": VERIFY_PROMPT},
-                        {"role": "user", "content": encoded(batch)}], id_schema("supported", ids, len(ids)))
+                        {"role": "user", "content": encoded(batch)}], id_schema("supported", ids, len(ids)), **options)
         if set(parse_ids(raw, "supported", ids, len(ids), empty=True)) != set(ids):
             raise ValueError("В пересказе есть утверждения без опоры на текст")
     return "\n\n".join(claim["text"].strip() + " " + "".join(f"[{source}]" for source in claim["sources"]) for claim in claims)
 
 
-async def respond(settings, payload, documents, question, mode="text", full=False, allow_read=True, sources=()):
+async def respond(settings, payload, documents, question, mode="text", full=False, allow_read=True, sources=(), private_context_root=None):
     """Keep all generated drafts internal until grounded in immutable original excerpts."""
     if not full and allow_read and documents and not fully_visible(documents, sources):
         yield {"type": "stage", "text": "Выбираю способ чтения файла…"}
-        full = await choose_mode(settings, documents, question, payload[1:-1]) == "full"
+        full = await choose_mode(settings, documents, question, payload[1:-1], private_context_root=private_context_root) == "full"
     if not full:
-        async with aclosing(providers.chat(settings, payload)) as output:
+        options = {"private_context_root": private_context_root} if private_context_root is not None else {}
+        async with aclosing(providers.chat(settings, payload, **options)) as output:
             async for delta in output:
                 yield {"type": "delta", "text": delta}
         return
     yield {"type": "read_all"}
     work = settings.model_copy(update={"response_tokens": min(1024, providers.response_limit(settings)), "temperature": 0})
-    budget = (work.context_tokens - providers.response_limit(work)) * 2 - 256 - len(ANSWER_PROMPT) - len(question) - len(encoded(answer_schema(evidence_limit(documents)))) - 100
+    budget = (work.context_tokens - providers.response_limit(work)) * 2 - 256 - len(ANSWER_PROMPT) - len(question) - len(encoded(answer_schema(EVIDENCE))) - 100
     prepared = None
-    async with aclosing(prepare(settings, documents, budget)) as reading:
+    async with aclosing(prepare(settings, documents, budget, private_context_root=private_context_root)) as reading:
         async for update in reading:
             if update["type"] == "prepared":
                 prepared = update
@@ -340,7 +338,7 @@ async def respond(settings, payload, documents, question, mode="text", full=Fals
         raise ValueError("В файле нет текста для пересказа")
     yield {"type": "progress", "phase": "answering", "current": 0, "total": 1, "text": "Все части обработаны · составляю и проверяю пересказ…"}
     try:
-        answer = await verified_answer(settings, question, prepared["text"], prepared["evidence"])
+        answer = await verified_answer(settings, question, prepared["text"], prepared["evidence"], private_context_root=private_context_root)
     except ValueError:
         answer = ("Свободный пересказ не прошёл проверку по источнику. Вместо него — дословные опорные отрывки в порядке текста; это не связный пересказ:\n\n" +
                   "\n\n".join(f"[{i + 1}] «{item['text'].strip()}»" for i, item in enumerate(prepared["evidence"])))

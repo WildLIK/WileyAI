@@ -28,12 +28,17 @@ def test_chat_tiers_and_disabled_setting(scene, monkeypatch):
     monkeypatch.setattr(providers, "chat", generate)
 
     # The audio fast path accepts and executes the existing command before model selection.
-    assert outcome(chat(client, "Следующий трек"))["status"] == "confirmed"
+    action_events = chat(client, "Следующий трек")
+    assert outcome(action_events)["status"] == "confirmed"
+    assert not any(event["type"] == "live_stage" for event in action_events)
     assert inference == catalog == []
 
     def ask(text):
         conversation_id = client.post("/conversations", json={"title": "Fixture"}).json()["id"]
         events = chat(client, text, conversation_id=conversation_id)
+        live = [event for event in events if event["type"] == "live_stage"]
+        assert [event["stage"] for event in live] == ["model", "generating"]
+        assert {event["source"] for event in live} == {"Ollama · " + inference[-1]}
         return next(item for item in events if item["type"] == "voice_timing")
 
     store.patch_settings({"intent_gate": True})

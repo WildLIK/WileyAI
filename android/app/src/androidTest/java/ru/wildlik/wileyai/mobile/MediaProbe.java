@@ -3,6 +3,7 @@ package ru.wildlik.wileyai.mobile;
 import android.app.Instrumentation;
 import android.content.*;
 import android.media.MediaMetadata;
+import android.media.VolumeProvider;
 import android.media.session.*;
 import android.os.*;
 import java.util.concurrent.*;
@@ -13,11 +14,11 @@ final class MediaProbe {
     private static final long ACTIONS=PlaybackState.ACTION_PLAY|PlaybackState.ACTION_PAUSE|PlaybackState.ACTION_SKIP_TO_NEXT|PlaybackState.ACTION_SKIP_TO_PREVIOUS|PlaybackState.ACTION_SEEK_TO;
     private static void check(boolean value){if(!value)throw new AssertionError("Media probe failed");}
     private static final class Player implements AutoCloseable {
-        final MediaSession session; final MediaController controller; int state=PlaybackState.STATE_PAUSED,track=1,calls;long position=10000,actions=ACTIONS;boolean ignore,restartPrevious;
+        final MediaSession session; final MediaController controller; int state=PlaybackState.STATE_PAUSED,track=1,calls;long position=10000,actions=ACTIONS;boolean ignore,restartPrevious,releaseOnPlay,closed;
         Player(Context context){
             session=new MediaSession(context,"WileyAI-media-device-probe");controller=new MediaController(context,session.getSessionToken());
             session.setCallback(new MediaSession.Callback(){
-                public void onPlay(){calls++;if(!ignore){state=PlaybackState.STATE_PLAYING;publish();}}
+                public void onPlay(){calls++;if(releaseOnPlay)close();else if(!ignore){state=PlaybackState.STATE_PLAYING;publish();}}
                 public void onPlayFromMediaId(String id,Bundle extras){calls++;if(!ignore){state=PlaybackState.STATE_PLAYING;publish();}}
                 public void onPause(){calls++;state=PlaybackState.STATE_PAUSED;publish();}
                 public void onSkipToNext(){calls++;track++;position=0;publish();}
@@ -26,7 +27,7 @@ final class MediaProbe {
             },new Handler(Looper.getMainLooper()));session.setActive(true);publish();
         }
         void publish(){session.setMetadata(new MediaMetadata.Builder().putString(MediaMetadata.METADATA_KEY_MEDIA_ID,"probe-"+track).putString(MediaMetadata.METADATA_KEY_TITLE,"Public test "+track).putLong(MediaMetadata.METADATA_KEY_DURATION,600000).build());session.setPlaybackState(new PlaybackState.Builder().setState(state,position,state==PlaybackState.STATE_PLAYING?1:0,SystemClock.elapsedRealtime()).setActions(actions).build());}
-        public void close(){session.setActive(false);session.release();}
+        public void close(){if(closed)return;closed=true;session.setActive(false);session.release();}
     }
     private static String command(Instrumentation runner,Context context,Player player,String action)throws Exception{
         CountDownLatch done=new CountDownLatch(1);AtomicReference<String> response=new AtomicReference<>();runner.runOnMainSync(()->PlayerControl.operate(context,player.controller,action,text->{response.set(text);done.countDown();}));check(done.await(6,TimeUnit.SECONDS));check(response.get()!=null);return response.get();
@@ -60,19 +61,98 @@ final class MediaProbe {
             String[] failed=commandSpeech(runner,context,player[0],"play","Включи музыку");check(failed[0].contains("не подтвердил"));check(failed[1].contains("не подтвердил"));check(player[0].calls==1); // No automatic retry/toggle.
         }finally{runner.runOnMainSync(player[0]::close);}
     }
+    private record Outcome(boolean verified,String text) {}
+
+    private static Outcome universalCommand(Instrumentation runner,Context context,String verb,String target)throws Exception{
+        CountDownLatch done=new CountDownLatch(1);
+        AtomicReference<Outcome> result=new AtomicReference<>();
+        runner.runOnMainSync(()->PlayerControl.execute(context,new PhoneCommands.Action("media",verb,target),"",new PhoneActionReply(){
+            @Override public void result(String display,String spoken){result.set(new Outcome(false,display));done.countDown();}
+            @Override public void confirmed(String display,String spoken){result.set(new Outcome(true,display));done.countDown();}
+        }));
+        check(done.await(6,TimeUnit.SECONDS));
+        return result.get();
+    }
+
+    static void universalDenied(Instrumentation runner,Context context)throws Exception{
+        check(!PlayerControl.permitted(context));
+        android.content.SharedPreferences prefs=context.getSharedPreferences("universal-media-probe",0);
+        prefs.edit().putBoolean("universal_media",true).commit();
+        Context isolated=new ContextWrapper(context){@Override public android.content.SharedPreferences getSharedPreferences(String name,int mode){return prefs;}};
+        try {
+            Outcome denied=universalCommand(runner,isolated,"play","");
+            check(!denied.verified()&&denied.text().contains("Android требует доступ"));
+        } finally {prefs.edit().remove("universal_media").commit();}
+    }
+
+    static void universal(Instrumentation runner,Context context)throws Exception{
+        check(PlayerControl.permitted(context));
+        android.content.SharedPreferences prefs=context.getSharedPreferences("universal-media-probe",0);
+        prefs.edit().putBoolean("universal_media",true).commit();
+        Context isolated=new ContextWrapper(context){@Override public android.content.SharedPreferences getSharedPreferences(String name,int mode){return prefs;}};
+        Player[] players=new Player[2];
+        AtomicInteger firstId=new AtomicInteger(),secondId=new AtomicInteger();
+        VolumeProvider remote=new VolumeProvider(VolumeProvider.VOLUME_CONTROL_RELATIVE,10,4){
+            @Override public void onAdjustVolume(int direction){setCurrentVolume(getCurrentVolume()+direction);}
+        };
+        runner.runOnMainSync(()->{
+            players[0]=new Player(context);
+            players[1]=new Player(context);
+            players[0].state=PlaybackState.STATE_PLAYING;
+            players[0].publish();
+            players[1].session.setPlaybackToRemote(remote);
+            MediaSessions.ensure(isolated);
+        });
+        try{
+            long deadline=SystemClock.elapsedRealtime()+3000;
+            while((firstId.get()==0||secondId.get()==0)&&SystemClock.elapsedRealtime()<deadline){
+                runner.runOnMainSync(()->{
+                    for(var source:MediaSessions.snapshot()){
+                        var entry=MediaSessions.entry(source.id());
+                        if(entry.controller.getSessionToken().equals(players[0].session.getSessionToken()))firstId.set(source.id());
+                        if(entry.controller.getSessionToken().equals(players[1].session.getSessionToken()))secondId.set(source.id());
+                    }
+                });
+                Thread.sleep(25);
+            }
+            check(firstId.get()!=0&&secondId.get()!=0&&firstId.get()!=secondId.get());
+            Outcome next=universalCommand(runner,isolated,"next","");
+            check(next.verified()&&next.text().contains("Public test 2"));
+            check(players[0].calls==1&&players[1].calls==0);
+            check(universalCommand(runner,isolated,"pause","#"+firstId.get()).verified());
+            check(players[0].calls==2&&players[1].calls==0);
+            check(universalCommand(runner,isolated,"pause","#"+firstId.get()).verified());
+            check(players[0].calls==2);
+            Outcome volume=universalCommand(runner,isolated,"volume:down","#"+secondId.get());
+            check(volume.verified()&&remote.getCurrentVolume()==3);
+            Outcome localVolume=universalCommand(runner,isolated,"volume:down","#"+firstId.get());
+            check(!localVolume.verified()&&localVolume.text().contains("общую громкость"));
+            runner.runOnMainSync(()->players[1].releaseOnPlay=true);
+            Outcome vanished=universalCommand(runner,isolated,"play","#"+secondId.get());
+            check(!vanished.verified()&&vanished.text().contains("не подтверждён"));
+            check(players[1].calls==1);
+        }finally{
+            runner.runOnMainSync(()->{players[0].close();players[1].close();});
+            prefs.edit().remove("universal_media").commit();
+        }
+    }
     static void cold(Instrumentation runner,Context context)throws Exception{
         Player[] player=new Player[1];runner.runOnMainSync(()->{player[0]=new Player(context);player[0].state=PlaybackState.STATE_NONE;player[0].actions=0;player[0].publish();});
         try{CountDownLatch done=new CountDownLatch(1);AtomicReference<String> response=new AtomicReference<>();runner.runOnMainSync(()->PlayerControl.resume(context,player[0].controller,text->{response.set(text);done.countDown();}));check(done.await(6,TimeUnit.SECONDS));check(player[0].calls==1);check(player[0].state==PlaybackState.STATE_PLAYING);check(response.get().contains("воспроизводится"));}finally{runner.runOnMainSync(player[0]::close);}
     }
     static void coldCoordinator(Instrumentation runner,Context context)throws Exception{
+        coldCoordinator(runner,context,false);
+    }
+    static void coldCoordinator(Instrumentation runner,Context context,boolean universal)throws Exception{
         android.content.SharedPreferences prefs=context.getSharedPreferences("music-cold-probe",0);
-        prefs.edit().putString("preferred_music",context.getPackageName()+"/.MainActivity").commit();
+        prefs.edit().putString("preferred_music",context.getPackageName()+"/.MainActivity")
+                .putBoolean("universal_media",universal).commit();
         Context isolated=new ContextWrapper(context){@Override public android.content.SharedPreferences getSharedPreferences(String name,int mode){return prefs;}};
         Player[] player=new Player[1];CountDownLatch done=new CountDownLatch(2);AtomicReference<String> first=new AtomicReference<>(),second=new AtomicReference<>();
         runner.runOnMainSync(()->{player[0]=new Player(context);player[0].state=PlaybackState.STATE_NONE;player[0].publish();
             PhoneCommands.Action action=new PhoneCommands.Action("media","play","music");
             java.util.function.Consumer<Intent> launch=intent->new Handler(Looper.getMainLooper()).postDelayed(()->{player[0].state=PlaybackState.STATE_PAUSED;player[0].publish();},300);
-            PlayerControl.execute(isolated,action,"Включи музыку",launch,()->true,(display,spoken)->{first.set(spoken);done.countDown();});
+            PlayerControl.execute(isolated,action,"Пожалуйста, включи музыку на телефоне",launch,()->true,(display,spoken)->{first.set(spoken);done.countDown();});
             PlayerControl.execute(isolated,action,"Включи музыку",launch,()->true,(display,spoken)->{second.set(spoken);done.countDown();});
         });
         try{check(done.await(12,TimeUnit.SECONDS));check("Включаю музыку.".equals(first.get()));check(second.get().contains("Дождитесь"));check(player[0].calls==1);check(player[0].state==PlaybackState.STATE_PLAYING);}

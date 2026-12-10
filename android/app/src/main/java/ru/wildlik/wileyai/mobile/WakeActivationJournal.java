@@ -1,7 +1,7 @@
 package ru.wildlik.wileyai.mobile;
 
 import android.content.Context;
-import android.content.SharedPreferences;
+import android.os.SystemClock;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -30,8 +30,8 @@ import org.json.JSONObject;
  * latencies, accept/reject reason, and user feedback (manual false alarms & missed commands).
  */
 final class WakeActivationJournal {
-    static final String PREFS = "wiley-mobile";
-    static final String KEY_ENABLED = "wake_activation_journal_enabled";
+    private static final long TEST_WINDOW_MS = 5 * 60 * 1000;
+    private static volatile long testAudioUntil;
     static final int SAMPLE_RATE = 16000;
     static final int PRE_SAMPLES = 24000;  // 1.5 s
     static final int POST_SAMPLES = 24000; // 1.5 s
@@ -67,11 +67,11 @@ final class WakeActivationJournal {
     }
 
     static boolean isEnabled(Context context) {
-        return prefs(context).getBoolean(KEY_ENABLED, true);
+        return SystemClock.elapsedRealtime() < testAudioUntil;
     }
 
     static void setEnabled(Context context, boolean enabled) {
-        prefs(context).edit().putBoolean(KEY_ENABLED, enabled).apply();
+        testAudioUntil = enabled ? SystemClock.elapsedRealtime() + TEST_WINDOW_MS : 0;
     }
 
     static Path rootDir(Context context) {
@@ -373,10 +373,6 @@ final class WakeActivationJournal {
                 }
             }
         } catch (IOException ignored) {}
-    }
-
-    private static SharedPreferences prefs(Context context) {
-        return context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
     private WakeActivationJournal() {}

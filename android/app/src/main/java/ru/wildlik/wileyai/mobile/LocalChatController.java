@@ -82,11 +82,30 @@ final class LocalChatController {
         });
     }
     void submit(String value, Consumer<String> saved) {
+        submit(value,false,false,saved);
+    }
+    boolean localSource(){
+        return !preferences.getBoolean("brain_auto_route",false)&&!preferences.getBoolean("gateway_enabled",false)
+            &&!preferences.getBoolean("cloud_enabled",false)&&!preferences.getBoolean("account_enabled",false);
+    }
+    void submit(String value, boolean local, boolean typed, Consumer<String> saved) {
+        long sentAt=System.currentTimeMillis();
         work(() -> {
-            selected = repository.submit(selected, value);
+            selected = repository.submitComposer(selected,value,local&&localSource(),typed,sentAt);
             persist(preferences.edit().putString("phone_chat", selected).remove("phone_draft"));
             String id = selected;
             render(); post(() -> saved.accept(id));
+        });
+    }
+    void excludeFromLearning(Runnable saved){
+        work(()->{
+            if(selected.isEmpty()||repository.chat(selected)==null){
+                selected=repository.create("Новый чат");
+                persist(preferences.edit().putString("phone_chat",selected));
+            }
+            PreferenceLearning.excludeChat(repository.getWritableDatabase(),selected);
+            render();
+            post(saved);
         });
     }
     void reply(String id, String message) {

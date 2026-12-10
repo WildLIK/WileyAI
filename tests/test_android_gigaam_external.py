@@ -89,15 +89,21 @@ def test_external_pcm_reaches_gigaam_once_without_prompt(tmp_path, amplitude, mo
           class NeonWaveMath {static class LevelNormalizer {float observe(double x){return 0;}}}
           class VoiceSpectrum {float[] analyze(short[] b,int n){return new float[0];}}
           class AudioRouteManager {
-            static class EffectsSession implements AutoCloseable {public void close(){}}
+            static class EffectsSession implements AutoCloseable {boolean aecAttached,nsAttached;public void close(){}}
+            static class Watch implements AutoCloseable {public void close(){}}
+            static boolean microphoneUnavailable(android.content.Context context){throw new AssertionError("PCM handoff must not check a new input");}
+            static Watch watchCapture(android.content.Context context,VoiceTelemetry.Capture lease,android.media.AudioRecord record,Runnable interrupt){
+              throw new AssertionError("PCM handoff must not watch a second recorder");
+            }
             static int commandAudioSource(android.content.Context context){throw new AssertionError("PCM handoff must not initialize a new route");}
             static EffectsSession attachEffects(android.content.Context context,android.media.AudioRecord recorder,boolean enabled){
               throw new AssertionError("PCM handoff must reuse the existing capture effects");
             }
           }
-          class DiagnosticJournal {enum Event {AUDIO_RECORD_COUNT,GIGA_CAPTURE_MS,GIGA_VAD_DISCARDED_SAMPLES,GIGA_LIMIT_DISCARDED_SAMPLES,GIGA_AUDIO_MS,GIGA_DECODE_MS,GIGA_QUEUE_MS,PCM_PEAK_BUFFER_SAMPLES,PCM_DELIVERED_SAMPLES,PCM_ACCEPTED_SAMPLES,PCM_OVERFLOW_SAMPLES,PCM_DISCARDED_SAMPLES}}
+          class DiagnosticJournal {enum Event {AUDIO_RECORD_COUNT,GIGA_CAPTURE_MS,GIGA_VAD_DISCARDED_SAMPLES,GIGA_LIMIT_DISCARDED_SAMPLES,GIGA_AUDIO_MS,GIGA_DECODE_MS,GIGA_QUEUE_MS,PCM_PEAK_BUFFER_SAMPLES,PCM_DELIVERED_SAMPLES,PCM_ACCEPTED_SAMPLES,PCM_OVERFLOW_SAMPLES,PCM_DISCARDED_SAMPLES,
+            TURN_MIC_SOURCE,TURN_AUDIO_EFFECTS,TURN_PCM_FIRST_MS,TURN_VAD_START_MS,TURN_VAD_END_MS,TURN_PCM_BLOCKS,TURN_PCM_SAMPLES,TURN_CAPTURE_MS,TURN_RMS,TURN_BACKGROUND_RMS,TURN_STT_END_REASON}}
           class DiagnosticLog {static void event(DiagnosticJournal.Event e,long v){}}
-          class OfflineSpeechEngine {interface Listener {default void speechEnded(long stamp){} default void gigaStage(GigaAmSpeechEngine.Stage stage,long value){} default void level(float f){} default boolean wantsSpectrum(){return false;}
+          class OfflineSpeechEngine {interface Listener {default void speechEnded(long stamp){} default void gigaStage(GigaAmSpeechEngine.Stage stage,long value){} default void captureEvent(DiagnosticJournal.Event e,long v){} default void level(float f){} default boolean wantsSpectrum(){return false;}
             default void spectrum(float[] f){} default void ready(Runnable r){r.run();} void state(String s);void partial(String s);
             void result(String s);void error(String s);void finished();}}''',
         'ru/wildlik/wileyai/mobile/ExternalProbe.java': '''package ru.wildlik.wileyai.mobile;

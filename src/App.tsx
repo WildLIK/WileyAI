@@ -28,11 +28,13 @@ import {
 } from "./api";
 import { Productivity, Capabilities } from "./Productivity";
 import { MemoryPanel, MemorySuggestions } from "./Memory";
+import { PersonalityStyle } from "./PersonalityStyle";
 import { BackupPanel } from "./Backups";
 import { ComponentPanel } from "./Components";
 import { UpdateNotice, UpdatesPanel } from "./Updates";
 import { SetupWizard, type SetupProgress } from "./Setup";
 import { SearchSettings } from "./WebSearch";
+import { NewsDigest } from "./NewsDigest";
 import { SemanticSearch } from "./SemanticSearch";
 import { BackgroundSettings } from "./BackgroundSettings";
 import { WeatherBar } from "./WeatherBar";
@@ -60,11 +62,15 @@ import { HomeAssistantPanel } from "./HomeAssistant";
 import { DocumentPanel } from "./Documents";
 import { MonitorPanel, ResourceBadge } from "./Monitor";
 import { SettingsNavigation, type SettingsSection } from "./SettingsNavigation";
+import { StoragePanel } from "./StoragePanel";
+import { DownloadsPanel } from "./DownloadsPanel";
 import { AppearancePanel, ThemeSwitch } from "./AppearancePanel";
 import { applyAppearance, type Appearance } from "./appearance";
 import { ProcessStatus, type ProcessKind } from "./ProcessStatus";
 import { CloudSpeechSettings } from "./voice/CloudSpeech";
 import { ChatGPTConnection } from "./ChatGPTConnection";
+import { CloudProviderGroups } from "./CloudProviderGroups";
+import { WindowTextPanel } from "./WindowTextPanel";
 import { MobilePanel } from "./MobilePanel";
 import { OpenVoiceSettings } from "./voice/OpenVoice";
 import { usesOpenVoice, selectSpeechEngine } from "./voice/speechEngine";
@@ -88,6 +94,8 @@ import { ConversationControl } from "./voice/ConversationControl";
 import { AudioDevices } from "./voice/AudioDevices";
 import { SpeechOutput } from "./voice/output";
 import { TurnSpeech } from "./voice/turnSpeech";
+import { LiveBar } from "./LiveBar";
+import { applyTurn, providerStage, turnFinished, type LiveStatus } from "./liveBarState";
 import { SpeechUnavailable } from "./voice/ttsErrors";
 import {
   avatarPhase,
@@ -164,6 +172,7 @@ function Avatar({
 }: {
   path: string;
   speaking?: boolean;
+  onPlayback?: (source: string) => void;
   signal: AvatarSignal;
   settings: Settings;
 }) {
@@ -250,6 +259,8 @@ export function App() {
     [],
   );
   const [connected, setConnected] = useState(false);
+  const [modelReadiness, setModelReadiness] = useState("unknown");
+  const [groupModel, setGroupModel] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [lastHeard, setLastHeard] = useState("");
@@ -322,6 +333,20 @@ export function App() {
   const chatDrafts = useRef(new Map<string, string>());
   const [answerStore] = useState(createAnswerStore);
   const [busy, setBusy] = useState(false);
+  const [liveTurn, setLiveTurn] = useState<LiveStatus | null>(null);
+  const [liveUpdate, setLiveUpdate] = useState(false);
+  const [liveMigrating, setLiveMigrating] = useState(false);
+  const [livePlayer, setLivePlayer] = useState("");
+  const [liveSpeechEngine, setLiveSpeechEngine] = useState("");
+  const [liveMicFailure, setLiveMicFailure] = useState<"permission" | "micBusy" | null>(null);
+  const [liveEnabled, setLiveEnabled] = useState(() => localStorage.getItem("wiley-live-bar") !== "off");
+  useEffect(() => liveEnabled ? window.wiley.onStorageMove?.(setLiveMigrating) : undefined, [liveEnabled]);
+  const terminalId = liveTurn && liveTurn.stage !== "done" && turnFinished(liveTurn.stage) ? liveTurn.id : undefined;
+  useEffect(() => {
+    if (!terminalId) return;
+    const timer = setTimeout(() => setLiveTurn(current => current?.id === terminalId ? null : current), 4500);
+    return () => clearTimeout(timer);
+  }, [terminalId]);
   const [searchNext, setSearchNext] = useState(false);
   const [stage, setStage] = useState("");
   const [readingProgress, setReadingProgress] =
@@ -335,6 +360,7 @@ export function App() {
     owner: false,
     phase: "idle",
   });
+  const [conversationPcm, setConversationPcm] = useState(false);
   const [voiceDiagnostics, setVoiceDiagnostics] = useState<VoiceDiagnostics | null>(null);
   const [voiceEvents, setVoiceEvents] = useState<VoiceEvent[]>([]);
   const [voiceSessionPolicy, setVoiceSessionPolicy] = useState<VoiceSessionPolicy | null>(null);
@@ -478,8 +504,11 @@ export function App() {
     piper_voices: [],
   });
   const [recording, setRecording] = useState(false);
+  const [recordingAudio, setRecordingAudio] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadKind, setUploadKind] = useState<"speech" | "document">("speech");
+  const manualCaptureReady = recording && recordingAudio;
+  const conversationCaptureReady = conversation.active && conversation.owner && conversationPcm;
   const character = useAvatarState({
     ...avatarCue,
     energy: avatarEnergy,
@@ -500,8 +529,8 @@ export function App() {
             "queued",
           ].includes(conversation.phase)),
       listening:
-        recording ||
-        (conversation.owner &&
+        manualCaptureReady ||
+        (conversationCaptureReady &&
           ["calibrating", "listening", "awaiting", "hearing", "pause", "checking"].includes(conversation.phase)),
     }),
   });
@@ -549,18 +578,39 @@ export function App() {
 
   const fail = useCallback((error: unknown) => {
     if (error instanceof DOMException && error.name === "AbortError") return;
+    if (error instanceof Error && error.cause instanceof DOMException) {
+      const name = error.cause.name;
+      if (name === "NotAllowedError") setLiveMicFailure("permission");
+      else if (["NotReadableError", "NotFoundError", "OverconstrainedError"].includes(name))
+        setLiveMicFailure("micBusy");
+    }
     setError(
       error instanceof Error ? error.message : "Не удалось выполнить действие",
     );
   }, []);
   const run = async (action: () => Promise<void>) => {
     setError("");
+    setLiveMicFailure(null);
     try {
       await action();
     } catch (error) {
       fail(error);
     }
   };
+  async function openSetup(step?: 1 | 2 | 3) {
+    if (!settings) return;
+    const saved = await request<SetupProgress>("/setup");
+    const start = saved.completed ? {
+      completed: false, step: 0,
+      mode: settings.llm_enabled === false ? "skip" : settings.provider === "ollama" ? "local" : "cloud",
+      voice_mode: settings.speak_answers ? "keep" : "text",
+    } : {};
+    const value = await request<SetupProgress>("/setup", "PUT", {
+      ...start, active: true, ...(step ? { step, ...(step === 2 ? { microphone: true } : {}) } : {}),
+    });
+    setSetup(value);
+    setSetupOpen(true);
+  }
   // Stable message callbacks keep unchanged chat rows from re-rendering.
   const speakMessage = useHandler((text: string) => run(() => speak(text)));
   const continueAnswer = useHandler(
@@ -576,12 +626,16 @@ export function App() {
       connected: boolean;
       installed: { id: string; size: number }[];
       error?: string;
+      readiness?: string;
+      group_model?: string;
     }>("/models");
     if (
       epoch === modelRefreshEpoch.current &&
       dataVersion === dataEpoch.current
     ) {
       setConnected(data.connected);
+      setModelReadiness(data.readiness || "unknown");
+      setGroupModel(data.group_model || "");
       setInstalled(data.installed);
     }
     return data;
@@ -855,6 +909,7 @@ export function App() {
     const owner =
       micOwner.current?.kind === "conversation" ? micOwner.current : null;
     conversationEpoch.current++;
+    setConversationPcm(false);
     const starting = conversationStarting.current;
     conversationStarting.current = null;
     if (starting) {
@@ -887,6 +942,7 @@ export function App() {
     if (recorder.current?.state === "recording") recorder.current.stop();
     audioStream.current?.getTracks().forEach((track) => track.stop());
     setRecording(false);
+    setRecordingAudio(false);
     setUploading(false);
     stopAudio();
     void endConversation().catch(fail);
@@ -1141,7 +1197,12 @@ export function App() {
     signal?: AbortSignal,
     onSpeaking?: (text: string) => void | Promise<void>,
     onSpeechTiming?: (stage: "tts_requested" | "tts_playing") => void,
+    explicitSample = false,
   ) {
+    if (config.tts_engine === "cloud" && !explicitSample) {
+      config = { ...config, tts_engine: "sapi", tts_voice: "" };
+      setNotice("Ответ озвучивается системным голосом, чтобы не отправлять историю и память в облачную озвучку.");
+    }
     channel.current?.postMessage({ type: "interrupt-speech" });
     stopAudio();
     const generation = ++speechGeneration.current;
@@ -1196,6 +1257,7 @@ export function App() {
                   playbackMarked = true;
                   onSpeechTiming?.("tts_playing");
                 }
+                setLiveSpeechEngine(config.tts_engine);
                 setSpeechPhase("playing");
               }
             },
@@ -1248,7 +1310,7 @@ export function App() {
       throw new Error("Сначала завершите текущий разговор.");
     signal?.throwIfAborted();
     if (!config) return;
-    const output = startSpeech(config, signal);
+    const output = startSpeech(config, signal, undefined, undefined, sample);
     if (sample) output.whole(text);
     else output.finish(text);
     await output.done;
@@ -1301,7 +1363,18 @@ export function App() {
     busyRef.current = true;
     const controller = new AbortController();
     abort.current = controller;
+    const liveId = options.requestId || crypto.randomUUID();
+    let liveFailure = false;
+    let streamInterrupted = false;
+    const publish = (stage: LiveStatus["stage"], source = "", begin = false, retryAfter?: number) => {
+      const terminal = turnFinished(stage);
+      setLiveTurn(current => applyTurn(current, { id: liveId, stage, source,
+        startedAt: performance.now(), cancellable: !terminal && stage !== "stopping", retryAfter }, begin));
+    };
+    publish("routing", "", true);
     const cancel = () => controller.abort();
+    let dispatched = false;
+    controller.signal.addEventListener("abort", () => publish(dispatched ? "stopping" : "cancelled"), { once: true });
     options.signal?.addEventListener("abort", cancel, { once: true });
     let completed = "";
     const chatId = activeChatRef.current;
@@ -1341,18 +1414,24 @@ export function App() {
       }
       controller.signal.throwIfAborted();
       options.onDispatched?.();
+      dispatched = true;
       await stream(
         text,
         selectedDocsRef.current,
         controller.signal,
         (event) => {
           if (chatId !== activeChatRef.current) return;
+          if (controller.signal.aborted) return;
           speech.event(event);
+          if (event.type === "live_stage" && event.stage && event.source) publish(event.stage, event.source);
           if (event.type === "voice_timing" && config?.voice_diagnostics && options.conversation)
             setVoiceDiagnostics((value) => value && ({ ...value, interpretationMs: event.interpretation_ms, llmMs: event.llm_ms,
               firstOutputMs: event.model_first_ms !== undefined && event.model_begin_ms !== undefined
                 ? event.model_first_ms - event.model_begin_ms : undefined }));
-          if (event.type === "speech_mode" && event.mode === "action") options.onExecuting?.();
+          if (event.type === "speech_mode" && event.mode === "action") {
+            publish("executing");
+            options.onExecuting?.();
+          }
           if (event.type === "voice_diagnostic" && config?.voice_diagnostics && event.text)
             setNotice((value) => `${value} ${event.text}`.trim());
           if (event.type === "user" && event.message) {
@@ -1402,10 +1481,13 @@ export function App() {
             setError(event.text || "Ответ остановлен из-за повторов модели.");
           }
           if (event.type === "error") {
+            liveFailure = true;
+            publish(providerStage(event.code, !!event.partial_saved), "", false, event.retry_after ?? undefined);
             streamError = event.text || "Ошибка модели";
             setError(streamError);
           }
           if (event.type === "done" && event.message) {
+            publish("done");
             completed = event.message.content;
             if (!modelMood) reactToTurn(completed);
             setMessages((items) => withMessage(items, event.message!));
@@ -1418,6 +1500,7 @@ export function App() {
         !!options.fullDocument,
         options.recognitionId,
         options.requestId,
+        confirmed => publish(confirmed ? "cancelled" : "stopUnknown"),
       );
       if (streamError) {
         speech.finish("");
@@ -1436,6 +1519,13 @@ export function App() {
       }
       return completed;
     } catch (error) {
+      streamInterrupted = !controller.signal.aborted && error instanceof TypeError;
+      if (controller.signal.aborted && !dispatched) publish("cancelled");
+      else if (!controller.signal.aborted && !liveFailure) publish(error instanceof TypeError ? "disconnected" : "failed");
+      if (chatId === activeChatRef.current) {
+        avatarCueRef.current = { ...idleAvatar };
+        setAvatarCue(avatarCueRef.current);
+      }
       speech.cancel();
       if (options.conversation) throw error;
       if (!(error instanceof DOMException && error.name === "AbortError")) {
@@ -1450,8 +1540,9 @@ export function App() {
       }
       return "";
     } finally {
+      publish("done");
       options.signal?.removeEventListener("abort", cancel);
-      if (controller.signal.aborted && chatId === activeChatRef.current) {
+      if ((controller.signal.aborted || streamInterrupted) && chatId === activeChatRef.current) {
         const epoch = dataEpoch.current;
         try {
           const history = await request<Message[]>(scoped("/messages", chatId));
@@ -1622,6 +1713,9 @@ export function App() {
         prepare: async (signal) => {
           await request("/voice/prepare", "POST", { conversation_id: activeChatRef.current }, signal);
         },
+        onPcmActivity: (active) => {
+          if (epoch === conversationEpoch.current) setConversationPcm(active);
+        },
         onPhase: (phase) => {
           if (phase === "idle") {
             void window.wiley.releaseConversation(lease);
@@ -1749,6 +1843,7 @@ export function App() {
   async function startRecording(owner: { kind: "recording" }) {
     stopAudio();
     const generation = ++manualGeneration.current;
+    setRecordingAudio(false);
     manualDiscard.current = false;
     const controller = new AbortController();
     manualAbort.current = controller;
@@ -1791,11 +1886,20 @@ export function App() {
     const audio = new MediaRecorder(media, { mimeType: "audio/webm" });
     recorder.current = audio;
     const chunks: BlobPart[] = [];
-    audio.ondataavailable = (event) => chunks.push(event.data);
+    let hasAudio = false;
+    audio.ondataavailable = (event) => {
+      if (event.data.size === 0 || generation !== manualGeneration.current) return;
+      chunks.push(event.data);
+      if (!hasAudio && audio.state === "recording") {
+        hasAudio = true;
+        setRecordingAudio(true);
+      }
+    };
     audio.onstop = () => {
       media.getTracks().forEach((track) => track.stop());
       releaseMic(owner);
       setRecording(false);
+      setRecordingAudio(false);
       if (manualDiscard.current || generation !== manualGeneration.current)
         return;
       setUploading(true);
@@ -1834,7 +1938,7 @@ export function App() {
         .finally(() => setUploading(false));
     };
     try {
-      audio.start();
+      audio.start(250);
     } catch (error) {
       media.getTracks().forEach((track) => track.stop());
       throw error;
@@ -1915,9 +2019,8 @@ export function App() {
           : "Escape — остановить",
     });
   if (
-    recording ||
-    (conversation.active &&
-      conversation.owner &&
+    manualCaptureReady ||
+    (conversationCaptureReady &&
       ["listening", "awaiting", "hearing", "pause", "checking"].includes(conversation.phase))
   )
     activity.push({
@@ -2245,13 +2348,51 @@ export function App() {
           )}
           <div className={"connection " + (connected ? "online" : "")}>
             <i />
-            {connected ? settings.model : "Модель не подключена"}
+            {settings.llm_enabled === false ? "Модель выключена"
+              : groupModel ? "Группы · " + groupModel
+              : modelReadiness === "model_missing" ? "Модель отсутствует в каталоге"
+              : modelReadiness === "authorization" ? "Нужно подключить аккаунт или ключ"
+              : connected ? "Выбрана · " + settings.model : "Модель не подключена"}
           </div>
         </header>
-        <UpdateNotice showUpdates={() => { setSettingsSection("data"); setTab("settings"); }} />
+        {view !== "avatar" && liveEnabled && <LiveBar onCancel={() => abort.current?.abort()} states={[
+          liveTurn,
+          liveMicFailure ? { stage: liveMicFailure, source: "Windows" } : null,
+          speechPhase === "playing" ? { stage: "speaking", source: ({
+            silero: "Silero", silero_v5_6: "Silero", piper: "Piper", sapi: "SAPI",
+            qwen3: "Qwen3-TTS", cloud: "Облачная озвучка",
+          } as Record<string, string>)[liveSpeechEngine] || "" } : null,
+          conversation.phase === "transcribing" || uploading && uploadKind === "speech"
+            ? { stage: "recognizing", source: "" } : null,
+          manualCaptureReady || conversationCaptureReady && ["hearing", "pause", "checking", "thinking_listening"].includes(conversation.phase)
+            ? { stage: "listening", source: "" } : null,
+          recording && !manualCaptureReady || conversation.active &&
+            (["preparing", "calibrating"].includes(conversation.phase) ||
+              conversation.owner && !conversationPcm && ["awaiting", "listening"].includes(conversation.phase))
+            ? { stage: "preparing", source: "" } : null,
+          conversationCaptureReady && ["awaiting", "listening"].includes(conversation.phase)
+            ? { stage: "wake", source: "" } : !conversation.active ? { stage: "off", source: "" } : null,
+          voiceDownloading ? { stage: "downloading", source: "Голосовая модель" } : null,
+          ...jobs.filter(job => job.status === "running").map((job): LiveStatus => ({
+            stage: "downloading", source: job.model, id: job.id, progress: { current: job.completed, total: job.total },
+          })),
+          liveUpdate ? { stage: "updating", source: "" } : null,
+          liveMigrating ? { stage: "migrating", source: "" } : null,
+          livePlayer ? { stage: "music", source: livePlayer } : null,
+        ]} />}
+        <UpdateNotice onChecking={setLiveUpdate} showUpdates={() => { setSettingsSection("data"); setTab("settings"); }} />
         {error && (
           <div className="error global-message" role="alert">
             <span>{error}</span>
+            {error.startsWith("Нет доступа к микрофону.") && (
+              <button type="button" onClick={() => void run(() => window.wiley.openMicrophoneSettings())}>Настройки микрофона Windows</button>
+            )}
+            {/^(Установите компонент (GigaAM ONNX|Whisper)|Скачайте выбранную модель распознавания)/.test(error) && (
+              <button type="button" onClick={() => void run(() => openSetup(2))}>Настроить распознавание</button>
+            )}
+            {/^(Сначала установите (Silero|голос Piper)|Системные голоса недоступны)/.test(error) && (
+              <button type="button" onClick={() => void run(() => openSetup(3))}>Настроить озвучку</button>
+            )}
             <button aria-label="Закрыть ошибку" onClick={() => setError("")}>
               ×
             </button>
@@ -2577,7 +2718,7 @@ export function App() {
                 ref={upload}
                 hidden
                 type="file"
-                accept=".txt,.md,.csv,.pdf,.docx"
+                accept=".txt,.md,.json,.csv,.pdf,.docx"
                 onChange={(event) => {
                   const file = event.target.files?.[0];
                   if (!file) return;
@@ -2627,6 +2768,7 @@ export function App() {
                   speaking={speaking}
                   signal={character}
                   settings={settings}
+                  onPlayback={liveEnabled ? setLivePlayer : undefined}
                 />
                 <h2>{settings.name}</h2>
                 <p>
@@ -3266,6 +3408,8 @@ export function App() {
                 onChange={setSettingsSection}
               />
               <div className="settings-content">
+                {settingsSection === "storage" && <div id="settings-panel-storage" role="tabpanel" aria-labelledby="settings-tab-storage" className="settings-panel"><StoragePanel /></div>}
+                {settingsSection === "downloads" && <div id="settings-panel-downloads" role="tabpanel" aria-labelledby="settings-tab-downloads" className="settings-panel"><DownloadsPanel /></div>}
                 <div id="settings-panel-mobile" role="tabpanel" aria-labelledby="settings-tab-mobile" hidden={settingsSection !== "mobile"} className="settings-panel">
                   {settingsSection === "mobile" && <MobilePanel />}
                 </div>
@@ -3373,6 +3517,7 @@ export function App() {
                         }
                       />
                     </label>
+                    <PersonalityStyle value={settings.response_style} onChange={(response_style) => setSettings({ ...settings, response_style })} />
                     <label>
                       Род речи персонажа
                       <select
@@ -3410,6 +3555,12 @@ export function App() {
                 >
                   <div className="card">
                     <h2>Подключение модели</h2>
+                    <SettingsSwitch
+                      label="Модель для общения"
+                      description="При отключении остаются системные команды. Подключение и выбранная модель сохраняются."
+                      checked={settings.llm_enabled !== false}
+                      onChange={(value) => setSettings({ ...settings, llm_enabled: value })}
+                    />
                     <SettingsSwitch label="Интеллектуальное понимание команд" description="Использует выбранную локальную модель для понимания нестандартных просьб и выбора доступных инструментов" checked={settings.intent_gate} onChange={(value) => setSettings({ ...settings, intent_gate: value })} />
                     {settings.provider === "ollama" && <label>
                       Быстрая модель для простых вопросов
@@ -3588,6 +3739,13 @@ export function App() {
                       </p>
                     </details>
                   </div>
+                  {settingsSection === "brain" && <CloudProviderGroups
+                    provider={savedSettings.current?.provider || settings.provider}
+                    busy={busy}
+                    onChanged={refreshModels}
+                    onError={fail}
+                  />}
+                  {settingsSection === "brain" && <WindowTextPanel onError={fail} />}
                 </div>
                 <div
                   id="settings-panel-speech"
@@ -4091,6 +4249,7 @@ export function App() {
                       setSearchKeyTouched(true);
                     }}
                   />
+                  {settingsSection === "search" && <NewsDigest/>}
                 </div>
                 <div
                   id="settings-panel-avatar"
@@ -4327,6 +4486,13 @@ export function App() {
                     onError={fail}
                     onNotice={setNotice}
                   />
+                  <label className="live-bar-toggle">
+                    <input type="checkbox" checked={liveEnabled} onChange={event => {
+                      const enabled = event.currentTarget.checked;
+                      localStorage.setItem("wiley-live-bar", enabled ? "on" : "off");
+                      setLiveEnabled(enabled);
+                    }} /> Строка состояния LiveBar
+                  </label>
                   <UpdatesPanel />
                   <BackgroundSettings
                     settings={settings}
@@ -4348,34 +4514,7 @@ export function App() {
                         uploading ||
                         speaking
                       }
-                      onClick={() =>
-                        void run(async () => {
-                          const current =
-                            await request<SetupProgress>("/setup");
-                          const value = await request<SetupProgress>(
-                            "/setup",
-                            "PUT",
-                            {
-                              active: true,
-                              ...(current.completed || current.step === 0
-                                ? {
-                                    completed: false,
-                                    step: 0,
-                                    mode:
-                                      settings.provider === "ollama"
-                                        ? "local"
-                                        : "cloud",
-                                    voice_mode: settings.speak_answers
-                                      ? "keep"
-                                      : "text",
-                                  }
-                                : {}),
-                            },
-                          );
-                          setSetup(value);
-                          setSetupOpen(true);
-                        })
-                      }
+                      onClick={() => void run(() => openSetup())}
                     >
                       Открыть мастер настройки
                     </button>

@@ -43,14 +43,19 @@ final class LocalModelSession implements AutoCloseable {
         }
     }
     record Output(String text, boolean stopped, Metrics metrics) {}
+    static final class PartialFailure extends IOException {
+        final String text;
+        PartialFailure(String text, Throwable cause) { super("Локальный ответ прервался", cause); this.text=text; }
+    }
     final class Ticket {
         final CompletableFuture<Output> result = new CompletableFuture<>();
         final AtomicBoolean cancelled = new AtomicBoolean();
         final AtomicInteger cancellationReason = new AtomicInteger();
         final long submitted = System.nanoTime(), version;
+        volatile String timeoutPhase = "";
         Ticket(long version) { this.version = version; }
         void cancel() { cancellationReason.compareAndSet(0,1);abort(this); }
-        void timeout() { cancellationReason.compareAndSet(0,2);abort(this); }
+        void timeout(String phase) { if(cancellationReason.compareAndSet(0,2))timeoutPhase=phase;abort(this); }
     }
     private final Backend nativeApi;
     private final MemoryReader memory;
@@ -61,6 +66,8 @@ final class LocalModelSession implements AutoCloseable {
     private long handle, version, idleVersion, loads, attempts, unloads, finishedAt;
     private long idleMillis;
     private int pending;
+    private long lastGenerationAt;
+    private boolean recentReuse;
     private Model loaded;
     private String desired = "", evict = "", lastUnload = "none";
     private Ticket active;
@@ -109,22 +116,27 @@ final class LocalModelSession implements AutoCloseable {
         long before=-1,after=-1;long[] nativeTimes={0,0,0};
         boolean cold=false, used=false, stopped=false, poisoned=false;
         String answer="";Throwable error=null;
-        ScheduledFuture<?> deadline=null;
+        ScheduledFuture<?> deadline=null, phaseDeadline=null;
         try {
-            check(t);synchronized(gate){active=t;}
-            deadline=timer.schedule(t::timeout,95,TimeUnit.SECONDS);
+            check(t);
+            if(started-t.submitted>TimeUnit.SECONDS.toNanos(12))
+                throw new IOException("Истекло время ожидания в очереди локальной модели.");
+            synchronized(gate){active=t;}
+            deadline=timer.schedule(()->t.timeout("total"),95,TimeUnit.SECONDS);
             if(loaded!=null && !loaded.identity().equals(model.identity()))unload("model_changed");
             Memory info=memory.read();before=info.available();
             if(!info.sufficient()) { unload("memory_before");throw new IOException("Сейчас мало свободной памяти для разговорной модели. Закройте тяжёлые приложения и повторите."); }
             check(t);cold=loaded==null;state.accept(cold);
             if(cold) {
+                phaseDeadline=timer.schedule(()->t.timeout("load"),70,TimeUnit.SECONDS);
                 long began=System.nanoTime();attempts++;
                 used=true;
                 long created=nativeApi.create();if(created==0)throw new IOException("Не удалось создать локальный движок");
                 synchronized(gate){handle=created;if(t.cancelled.get())nativeApi.cancel(handle);}
                 try{check(t);nativeApi.load(created,model.path());check(t);loaded=model;loads++;}
-                finally{load=System.nanoTime()-began;}
+                finally{phaseDeadline.cancel(false);load=System.nanoTime()-began;}
             } else used=true;
+            phaseDeadline=timer.schedule(()->t.timeout("first"),55,TimeUnit.SECONDS);
             check(t);long began=System.nanoTime();
             try{nativeApi.prepare(handle);}finally{context=System.nanoTime()-began;}check(t);
             if(grammar!=null) { began=System.nanoTime();try{nativeApi.grammar(handle,grammar.getBytes(StandardCharsets.UTF_8));}finally{rule=System.nanoTime()-began;}check(t); }
@@ -134,6 +146,10 @@ final class LocalModelSession implements AutoCloseable {
                 for(int i=0;i<256 && System.nanoTime()-began<TimeUnit.SECONDS.toNanos(90);i++) {
                     check(t);byte[] piece=nativeApi.next(handle);if(piece==null){ended=true;break;}bytes.write(piece);
                     if(first<0 && bytes.size()>0){first=System.nanoTime()-t.submitted;firstOutput.run();}
+                    if(piece.length>0) {
+                        phaseDeadline.cancel(false);
+                        phaseDeadline=timer.schedule(()->t.timeout("next"),25,TimeUnit.SECONDS);
+                    }
                     ByteBuffer input=ByteBuffer.wrap(bytes.toByteArray());CharBuffer output=CharBuffer.allocate(bytes.size());
                     StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPLACE).decode(input,output,false);output.flip();answer=output.toString();
                     if(System.nanoTime()-updated>TimeUnit.MILLISECONDS.toNanos(80)){updated=System.nanoTime();partial.accept(answer);}
@@ -145,6 +161,7 @@ final class LocalModelSession implements AutoCloseable {
             if(!stopped || failure instanceof Error) { error=failure;poisoned=true; }
         } finally {
             if(deadline!=null)deadline.cancel(false);
+            if(phaseDeadline!=null)phaseDeadline.cancel(false);
             try {
                 if(used && handle!=0) {
                     nativeTimes=nativeApi.timings(handle);nativeApi.finish(handle);
@@ -160,13 +177,24 @@ final class LocalModelSession implements AutoCloseable {
             synchronized(gate){stopped |= t.cancelled.get() || t.version!=version || closed;eviction=closed?"session_closed":evict;evict="";}
             try{if(!eviction.isEmpty())unload(eviction);after=memory.read().available();}
             catch(Throwable cleanup){if(error==null)error=cleanup;}
-            synchronized(gate){if(active==t)active=null;pending--;finishedAt=System.nanoTime();scheduleIdle();}
+            synchronized (gate) {
+                if (active == t) active = null;
+                pending--;
+                finishedAt = System.nanoTime();
+                if (error == null && !stopped) {
+                    recentReuse = lastGenerationAt != 0 && finishedAt - lastGenerationAt <= TimeUnit.SECONDS.toNanos(90);
+                    lastGenerationAt = finishedAt;
+                }
+                scheduleIdle();
+            }
             if(nativeTimes==null || nativeTimes.length!=3)nativeTimes=new long[]{0,0,0};
             String result=error!=null?"failed":stopped?"stopped":"completed";
             if(stopped)t.cancellationReason.compareAndSet(0,3);
             Metrics metrics=new Metrics(cold,result,loads,attempts,unloads,lastUnload,ms(load),ms(context),ms(rule),ms(preparation),ms(generation),ms(System.nanoTime()-t.submitted),ms(started-t.submitted),first<0?-1:ms(first),before,after,ms(nativeTimes[0]),ms(nativeTimes[1]),ms(nativeTimes[2]),t.cancellationReason.get());
             publish(metrics);
-            if(error!=null)t.result.completeExceptionally(error);else t.result.complete(new Output(answer.trim(),stopped,metrics));
+            if(error!=null)t.result.completeExceptionally(grammar==null&&!answer.isBlank()
+                    ?new PartialFailure(answer.trim(),error):error);
+            else t.result.complete(new Output(answer.trim(),stopped,metrics));
         }
     }
     private void publish(Metrics metrics) { latest=metrics;try{observer.accept(metrics);}catch(RuntimeException ignored){} }
@@ -183,6 +211,14 @@ final class LocalModelSession implements AutoCloseable {
             });}
         },remaining,TimeUnit.MILLISECONDS);
     }
+    boolean hasWork() {
+        synchronized (gate) { return active != null || pending > 0; }
+    }
+
+    boolean reusedRecently() {
+        synchronized (gate) { return recentReuse && System.nanoTime() - lastGenerationAt <= TimeUnit.MINUTES.toNanos(15); }
+    }
+
     void idleTimeout(long millis) {
         if(millis<1)throw new IllegalArgumentException();
         synchronized(gate){if(closed)return;if(idleMillis==millis)return;idleMillis=millis;cancelIdle();scheduleIdle();}

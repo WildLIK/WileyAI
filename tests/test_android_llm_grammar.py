@@ -22,8 +22,8 @@ def grammar_tools(tmp_path_factory):
     if not parser.is_file() or not java or not javac:
         pytest.skip('Pinned llama.cpp grammar probe and JDK are required')
     directory = tmp_path_factory.mktemp('c8a-grammar')
-    files = [SOURCE / name for name in ('StrictJson.java', 'AndroidTools.java', 'ToolRun.java', 'StructuredActionAdapter.java')]
-    files.append(ROOT / 'tests/android/C8GrammarProbe.java')
+    files = [SOURCE / name for name in ('StrictJson.java', 'AndroidTools.java', 'ToolRun.java', 'StructuredActionAdapter.java', 'VerifiedVoiceText.java')]
+    files.extend(ROOT / f'tests/android/{name}.java' for name in ('C8GrammarProbe', 'VerifiedVoiceTextProbe'))
     subprocess.run([javac, '-encoding', 'UTF-8', '-d', str(directory), *map(str, files)], check=True, capture_output=True)
     grammars = {}
     for name in ('empty', 'one', 'multiple'):
@@ -31,6 +31,12 @@ def grammar_tools(tmp_path_factory):
         path = directory / (name + '.gbnf')
         path.write_bytes(generated.stdout)
         grammars[name] = path
+    voice = directory / 'voice.gbnf'
+    voice.write_bytes(subprocess.run(
+        [java, '-cp', str(directory), 'ru.wildlik.wileyai.mobile.VerifiedVoiceTextProbe', 'grammar'],
+        check=True, capture_output=True,
+    ).stdout)
+    grammars['voice'] = voice
     return parser, grammars
 
 
@@ -47,6 +53,11 @@ UNKNOWN = '{"steps":[{"tool":"open_app","arguments":{"app_name":"x"}}],"reply":"
     ('one', UNKNOWN, 'REJECT'), ('multiple', EMPTY, 'ACCEPT'),
     ('multiple', GET_TIME, 'ACCEPT'), ('multiple', SET_VOLUME, 'ACCEPT'),
     ('multiple', UNKNOWN, 'REJECT'),
+    ('voice', '<wiley_answer>One sentence. Second sentence.</wiley_answer>', 'ACCEPT'),
+    ('voice', '<wiley_answer>Short answer\nAnother line.</wiley_answer>', 'ACCEPT'),
+    ('voice', '<wiley_answer>Private <think> content.</wiley_answer>', 'REJECT'),
+    ('voice', '<wiley_answer>{"tool":"open_app"}</wiley_answer>', 'REJECT'),
+    ('voice', '<wiley_answer>Unframed tail', 'REJECT'),
 ])
 def test_real_llama_grammar(grammar_tools, grammar, sample, expected):
     parser, grammars = grammar_tools

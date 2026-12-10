@@ -38,7 +38,7 @@ public final class PinnedTls {
             }
         };
         SSLContext context = SSLContext.getInstance("TLS"); context.init(null, new TrustManager[]{trust}, new SecureRandom());
-        HttpsURLConnection conn = (HttpsURLConnection) new URL("https://" + host + ":" + port + path).openConnection();
+        HttpsURLConnection conn = (HttpsURLConnection) new URL("https://" + host + ":" + port + path).openConnection(java.net.Proxy.NO_PROXY);
         conn.setSSLSocketFactory(context.getSocketFactory());
         conn.setHostnameVerifier((hostname, session) -> hostname.equals(host)); // A matching certificate pin is required above.
         conn.setInstanceFollowRedirects(false); conn.setConnectTimeout(5000); conn.setReadTimeout(180000); conn.setRequestMethod(method);

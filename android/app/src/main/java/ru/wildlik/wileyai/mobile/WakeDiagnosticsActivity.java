@@ -39,6 +39,7 @@ public final class WakeDiagnosticsActivity extends Activity {
     private TextView summaryText;
     private Button missedBtn;
     private MediaPlayer player;
+    private VoiceOutput output;
     private volatile boolean recordingMissed;
 
     @Override protected void onCreate(Bundle saved) {
@@ -51,11 +52,21 @@ public final class WakeDiagnosticsActivity extends Activity {
         root.addView(ui.text("Журнал активаций и диагностика", 22, ui.theme.text));
 
         Switch enabled = new Switch(this);
-        enabled.setText("Записывать журнал активаций (до/после WAV)");
+        enabled.setText("Сохранять тестовые фрагменты · 5 минут");
         enabled.setTextColor(ui.theme.text);
         enabled.setMinHeight(ui.dp(52));
         enabled.setChecked(WakeActivationJournal.isEnabled(this));
-        enabled.setOnCheckedChangeListener((b, on) -> WakeActivationJournal.setEnabled(this, on));
+        enabled.setOnCheckedChangeListener((b, on) -> {
+            if(!on){WakeActivationJournal.setEnabled(this,false);return;}
+            ui.dialog().setTitle("Сохранить тестовое аудио?")
+                .setMessage("После подтверждения WileyAI в течение пяти минут будет сохранять короткие фрагменты вокруг событий активации и текст распознанной команды. Данные остаются на телефоне до экспорта. Начинайте пробу, когда рядом нет посторонних разговоров.")
+                .setNegativeButton("Отмена",(d,w)->enabled.setChecked(false))
+                .setOnCancelListener(d->enabled.setChecked(false))
+                .setPositiveButton("Начать",(d,w)->{
+                    WakeActivationJournal.setEnabled(this,true);
+                    main.postDelayed(()->{if(!WakeActivationJournal.isEnabled(this))enabled.setChecked(false);},300000);
+                }).show();
+        });
         ui.styleControl(enabled);
         root.addView(enabled);
 
@@ -137,19 +148,29 @@ public final class WakeDiagnosticsActivity extends Activity {
 
     private void playWav(Path first, Path second) {
         stopPlayback();
+        output = VoiceOutput.request(this, "WAKE_PREVIEW", () -> startPlayback(first,second), reason -> {
+            stopPlayback();
+            Toast.makeText(this, "Воспроизведение прервано или аудиовыход занят", Toast.LENGTH_SHORT).show();
+        });
+    }
+    private void startPlayback(Path first, Path second) {
         try {
             player = new MediaPlayer();
+            player.setAudioAttributes(VoiceOutput.SPEECH);
             player.setDataSource(first.toAbsolutePath().toString());
             player.setOnCompletionListener(mp -> {
+                if (player != mp) return;
                 if (second != null) {
                     playWav(second, null);
                 } else {
                     stopPlayback();
                 }
             });
+            player.setOnErrorListener((mp,what,extra)->{if(player==mp)stopPlayback();return true;});
             player.prepare();
             player.start();
         } catch (Exception e) {
+            stopPlayback();
             Toast.makeText(this, "Не удалось воспроизвести аудиофрагмент", Toast.LENGTH_SHORT).show();
         }
     }
@@ -160,6 +181,7 @@ public final class WakeDiagnosticsActivity extends Activity {
             try { player.release(); } catch (Exception ignored) {}
             player = null;
         }
+        if (output != null) { output.close(); output=null; }
     }
 
     private void recordMissedCommand() {
@@ -171,38 +193,62 @@ public final class WakeDiagnosticsActivity extends Activity {
         recordingMissed = true;
         missedBtn.setEnabled(false);
         missedBtn.setText("Говорите пропущенную команду (3.5 с)…");
-        HandsFreeService.pauseExternal(() -> new Thread(() -> {
-            int minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-            AudioRecord rec = new AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION, SAMPLE_RATE,
-                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(8192, minBuf * 2));
+        if (!HandsFreeService.pauseExternal(this, this, () -> new Thread(() -> {
+            AudioRecord rec = null;
+            VoiceTelemetry.Capture capture = null;
+            AudioRouteManager.Watch watch = null;
+            java.util.concurrent.atomic.AtomicBoolean interrupted = new java.util.concurrent.atomic.AtomicBoolean();
             short[] pcm = new short[MISSED_SAMPLES];
             int pos = 0;
             try {
+                capture=VoiceTelemetry.reserveCapture(VoiceTelemetry.SAMPLE,android.os.SystemClock.elapsedRealtime());
+                if (capture==null || AudioRouteManager.microphoneUnavailable(this)) throw new IllegalStateException();
+                int minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                rec = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, SAMPLE_RATE,
+                        AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(8192, minBuf * 2));
                 if (rec.getState() == AudioRecord.STATE_INITIALIZED) {
                     rec.startRecording();
-                    while (pos < MISSED_SAMPLES && !isFinishing()) {
+                    capture.started();
+                    AudioRecord active = rec;
+                    watch=AudioRouteManager.watchCapture(this,capture,active,()->{
+                        interrupted.set(true);
+                        try { active.stop(); } catch (RuntimeException ignored) {}
+                    });
+                    while (pos < MISSED_SAMPLES && !isFinishing() && !interrupted.get()) {
                         int n = rec.read(pcm, pos, Math.min(2048, MISSED_SAMPLES - pos));
                         if (n <= 0) break;
                         pos += n;
                     }
                 }
+            } catch (RuntimeException unavailable) {
+                pos = 0;
             } finally {
-                try { rec.stop(); } catch (IllegalStateException ignored) {}
-                rec.release();
-                HandsFreeService.resumeExternal();
+                if (watch!=null) watch.close();
+                if (rec != null) {
+                    try { rec.stop(); } catch (IllegalStateException ignored) {}
+                    rec.release();
+                }
+                if(capture!=null)capture.close();
+                HandsFreeService.resumeExternal(this);
             }
+            if (interrupted.get()) pos=0;
             if (pos > 0) {
                 WakeActivationJournal.recordMissedCommandAsync(this, pcm, pos, "user_missed_command");
             }
+            boolean saved = pos > 0;
             main.postDelayed(() -> {
                 recordingMissed = false;
                 missedBtn.setEnabled(true);
                 missedBtn.setText("Записать пропущенную команду (3.5 с)");
                 refreshList();
-                Toast.makeText(this, "Пропущенная команда сохранена в журнал", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, saved ? "Пропущенная команда сохранена в журнал" : "Не удалось записать команду", Toast.LENGTH_SHORT).show();
             }, 250);
-        }, "MissedCommandCapture").start());
+        }, "MissedCommandCapture").start())) {
+            recordingMissed=false;
+            missedBtn.setEnabled(true);
+            missedBtn.setText("Записать пропущенную команду (3.5 с)");
+            Toast.makeText(this,"Микрофон занят",Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void confirmExportZip() {

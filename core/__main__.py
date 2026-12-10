@@ -1,4 +1,5 @@
 import argparse
+import os
 import socket
 import sys
 import threading
@@ -6,6 +7,26 @@ import threading
 import uvicorn
 
 from .api import create_app
+
+
+def wait_for_parent():
+    if os.name != "nt":
+        sys.stdin.buffer.read()
+        return
+    # A blocking CRT read holds the stdin fd lock. Native NumPy/OpenBLAS
+    # initialization also inspects that descriptor and can deadlock.
+    import ctypes
+    import msvcrt
+    import time
+    from ctypes import wintypes
+
+    pipe = wintypes.HANDLE(msvcrt.get_osfhandle(sys.stdin.fileno()))
+    peek = ctypes.WinDLL("kernel32", use_last_error=True).PeekNamedPipe
+    peek.argtypes = [wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+                     wintypes.LPDWORD, wintypes.LPDWORD, wintypes.LPDWORD]
+    peek.restype = wintypes.BOOL
+    while peek(pipe, None, 0, None, None, None):
+        time.sleep(0.2)
 
 
 def main():
@@ -20,10 +41,10 @@ def main():
     print(f"WILEYAI_PORT={sock.getsockname()[1]}", flush=True)
     server = uvicorn.Server(uvicorn.Config(app, log_level="warning", access_log=False))
     if args.parent_stdin:
-        def wait_for_parent():
-            sys.stdin.buffer.read()
+        def stop_after_parent():
+            wait_for_parent()
             server.should_exit = True
-        threading.Thread(target=wait_for_parent, name="desktop-lifecycle", daemon=True).start()
+        threading.Thread(target=stop_after_parent, name="desktop-lifecycle", daemon=True).start()
     server.run(sockets=[sock])
 
 

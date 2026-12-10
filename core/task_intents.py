@@ -325,7 +325,7 @@ async def propose(store, settings, text, zone=None, now=None, prior=None):
     prompt += "\nРазрешённые действия для этой просьбы: " + ", ".join(sorted(permitted)) + ". move=перенести на другой срок; stop=остановить повторяющуюся серию без нового срока."
     try:
         async with asyncio.timeout(60):
-            raw = await providers.structured(settings.model_copy(update={"temperature": 0}), [{"role": "system", "content": prompt}, {"role": "user", "content": text}], schema, max_chars=3500)
+            raw = await providers.structured(settings.model_copy(update={"temperature": 0}), [{"role": "system", "content": prompt}, {"role": "user", "content": text}], schema, max_chars=3500, private_context_root=store.root)
         d = Decision.model_validate(json.loads(raw, object_pairs_hook=unique_keys))
         if d.action not in permitted:
             raise ValueError("Предложенное действие не соответствует просьбе. Повторите её целиком.")

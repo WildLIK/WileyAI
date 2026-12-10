@@ -10,6 +10,19 @@ from .piper import catalog as piper_catalog
 DATA_DIR = Path(os.environ.get("WILEYAI_DATA_DIR", Path(__file__).resolve().parents[1] / "data"))
 
 
+def models_dir(root: Path) -> Path:
+    """Model weights live under the data root unless a category override is set
+    by the desktop storage panel (WILEYAI_MODELS_DIR)."""
+    override = os.environ.get("WILEYAI_MODELS_DIR")
+    return Path(override) if override else Path(root) / "models"
+
+
+def components_dir(root: Path) -> Path:
+    """Optional runtime components; the override mirrors the desktop panel."""
+    override = os.environ.get("WILEYAI_COMPONENTS_DIR")
+    return Path(override) if override else Path(root) / "components"
+
+
 class CloudSpeechProfile(BaseModel):
     """Per-service preferences, without credentials or reference audio."""
     model_config = {"extra": "forbid"}
@@ -57,10 +70,21 @@ class Settings(BaseModel):
     name: str = Field(default="Уайли", min_length=1, max_length=60)
     grammatical_gender: Literal["feminine", "masculine", "neutral"] = "feminine"
     personality: str = Field(default="Ты Уайли, личный ассистент. Общайся на русском, тепло и по существу. Учитывай предпочтения владельца. Не выдумывай выполненные действия и воспоминания.", max_length=8000)
+    response_style: Literal["default", "concise", "stepwise", "detailed"] = "default"
     provider: Literal["ollama", "compatible", "chatgpt"] = "ollama"
     chatgpt_connection: str = Field(default="", max_length=64, pattern=r"^(?:[a-f0-9]{64})?$")
     base_url: str = "http://127.0.0.1:11434"
+    # True: prefer the system-installed Ollama over the bundled runtime. The
+    # bundled runtime stays available and is used again when the toggle is off
+    # or the system engine is missing; WileyAI remains fully offline-capable.
+    prefer_system_ollama: bool = False
+    # True: keep the downloaded GGUF in the cache after a successful import.
+    # By default the cache copy is deleted once the engine confirms it stored
+    # its own blob: the same bytes otherwise sit in the cache and the blob
+    # store, and a repeat install re-downloads the pinned, hash-verified file.
+    keep_gguf_cache: bool = False
     model: str = Field(default="qwen3.5:4b", max_length=200)
+    llm_enabled: bool = True
     fast_model: str = Field(default="", max_length=200)
     profile: Literal["eco", "balanced", "quality"] = "balanced"
     voice_idle_timeout: Literal["profile", "never", "1m", "5m", "15m"] = "profile"
@@ -98,6 +122,8 @@ class Settings(BaseModel):
     speak_answers: bool = False
     action_speech: Literal["brief", "full", "off"] = "brief"
     memory_suggestions: bool = True
+    memory_share_categories: list[Literal["fact", "preference", "profile"]] = Field(default_factory=list, max_length=3)
+    memory_share_destination: str = Field(default="", max_length=2400)
     allow_file_open: bool = True
     allow_app_open: bool = True
     allow_web_open: bool = True
@@ -208,6 +234,11 @@ class AppearanceSettings(BaseModel):
     ui_glass: bool | None = None
 
 
+class OllamaSettings(BaseModel):
+    model_config = {"extra": "forbid"}
+    prefer_system_ollama: bool | None = None
+
+
 class CloudSettings(BaseModel):
     model_config = {"extra": "forbid"}
     tts_service: Literal["openrouter", "routerai", "compatible"] | None = None
@@ -231,6 +262,7 @@ class VoiceSettings(CloudSettings):
 
 
 CATALOG = [
+    {"id": "qwen3:0.6b", "name": "Qwen 3 · 0.6B", "kind": "llm", "engine": "ollama", "description": "Компактная локальная модель для коротких вопросов.", "size": "≈ 523 МБ", "languages": "Русский и другие", "source": "https://ollama.com/library/qwen3:0.6b", "license": "Apache-2.0"},
     {"id": "gigaam-v3", "name": "GigaAM v3 · E2E RNN-T", "kind": "stt", "engine": "GigaAM ONNX CPU", "description": "Русская речь с пунктуацией. Локально, без ключа и учётной записи. Полные веса без квантования; сначала установите компонент GigaAM ONNX.", "size": "≈ 854 МиБ + движок", "languages": "Русский", "source": "https://huggingface.co/istupakov/gigaam-v3-onnx", "license": "MIT"},
     {"id": "qwen3.5:4b", "name": "Qwen 3.5 · 4B", "kind": "llm", "engine": "ollama", "description": "Начальный сбалансированный вариант для общения и изображений.", "size": "≈ 3–4 ГБ", "languages": "Русский и другие", "source": "https://ollama.com/library/qwen3.5", "license": "Apache-2.0"},
     {"id": "huihui_ai/qwen3.5-abliterated:4b", "name": "Huihui Qwen 3.5 · 4B", "kind": "llm", "engine": "ollama", "description": "Вариант с уменьшенными ограничениями ответов. Качество сравнивается отдельно.", "size": "≈ 3–4 ГБ", "languages": "Мультиязычная", "source": "https://huggingface.co/huihui-ai/Huihui-Qwen3.5-4B-abliterated", "license": "Apache-2.0"},

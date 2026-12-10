@@ -25,7 +25,8 @@ def test_android_java_transport_over_real_http_sse(tmp_path):
         pytest.skip("JDK 17 required for Android Gateway wire acceptance")
     classes = tmp_path / "classes"
     classes.mkdir()
-    files = [ROOT / "android/app/src/main/java/ru/wildlik/wileyai/mobile/GatewayWire.java", ROOT / "tests/android/GatewayWireProbe.java"]
+    source = ROOT / "android/app/src/main/java/ru/wildlik/wileyai/mobile"
+    files = [source / "ProviderStatus.java", source / "GatewayWire.java", ROOT / "tests/android/GatewayWireProbe.java"]
     compile_result = subprocess.run([javac, "-encoding", "UTF-8", "-d", str(classes), *map(str, files)], capture_output=True, text=True, timeout=30)
     assert compile_result.returncode == 0, compile_result.stdout + compile_result.stderr
     key = secrets.token_bytes(32)

@@ -8,6 +8,8 @@ export const SETTINGS_SECTIONS = [
   { id: "search", label: "Поиск", icon: "⌕" },
   { id: "avatar", label: "Аватар", icon: "◇" },
   { id: "data", label: "Данные и копии", icon: "▤" },
+  { id: "storage", label: "Хранилище", icon: "▧" },
+  { id: "downloads", label: "Загрузки", icon: "↓" },
 ] as const;
 export type SettingsSection = (typeof SETTINGS_SECTIONS)[number]["id"];
 

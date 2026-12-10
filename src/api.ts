@@ -1,7 +1,13 @@
 import type { ConversationState, Phase } from "./voice/conversation";
 import { validateConnection, type Connection } from "./connection";
-import { SpeechCooldown, SpeechUnavailable, retryAfterMs } from "./voice/ttsErrors";
+import {
+  SpeechCooldown,
+  SpeechUnavailable,
+  retryAfterMs,
+} from "./voice/ttsErrors";
 const speechCooldown = new SpeechCooldown();
+
+export type ResponseStyle = "default" | "concise" | "stepwise" | "detailed";
 
 export interface Settings {
   ui_theme: "aurora" | "ice" | "ember" | "nebula";
@@ -10,10 +16,12 @@ export interface Settings {
   name: string;
   grammatical_gender: "feminine" | "masculine" | "neutral";
   personality: string;
+  response_style: ResponseStyle;
   provider: "ollama" | "compatible" | "chatgpt";
   chatgpt_connection: string;
   base_url: string;
   model: string;
+  llm_enabled: boolean;
   fast_model: string;
   profile: "eco" | "balanced" | "quality";
   voice_idle_timeout: "profile" | "never" | "1m" | "5m" | "15m";
@@ -82,7 +90,8 @@ export interface Settings {
   voice_diagnostics: boolean;
   conversation_listen_while_thinking: boolean;
   conversation_queue_mode: "sequential" | "latest" | "queue";
-  conversation_endpoint_mode: "auto" | "commands" | "conversation" | "dictation";
+  conversation_endpoint_mode:
+    "auto" | "commands" | "conversation" | "dictation";
   conversation_vad: "auto" | "silero" | "rms";
   conversation_smart_turn: boolean;
   conversation_barge_in: boolean;
@@ -206,11 +215,15 @@ export interface Memory {
   id: string;
   content: string;
   created: string;
-  category: "fact" | "preference" | "profile";
+  category: "fact" | "preference" | "profile" | "project" | "event" | "person_relation";
   pinned: number;
   updated: string;
   revision: number;
   source_text: string | null;
+  status?: "active" | "archived" | "disputed" | "expired";
+  expires_at?: string | null;
+  entity?: string | null;
+  source_kind?: "legacy" | "manual" | "explicit" | "candidate" | "imported";
 }
 export interface MemoryCandidate {
   id: string;
@@ -228,6 +241,7 @@ export interface Doc {
   preview?: string;
 }
 export interface Job {
+  trusted_gguf?: boolean;
   id: string;
   model: string;
   status: string;
@@ -364,6 +378,29 @@ declare global {
         enabled: boolean,
       ): Promise<{ available: boolean; enabled: boolean }>;
       startOllama(): Promise<void>;
+      restartSetupBackend(): Promise<Connection>;
+      onStorageMove?(callback: (active: boolean) => void): () => void;
+      storageInfo(): Promise<{
+        root: string;
+        drive: string;
+        total: number;
+        free: number;
+        sizes: { models: number; components: number; cache: number };
+        categories?: {
+          models: string;
+          components: string;
+          cache: string;
+        };
+        pending?: string;
+        notice?: string;
+      }>;
+      openStorage(folder?: string): Promise<void>;
+      clearStorageCache(): ReturnType<typeof window.wiley.storageInfo>;
+      moveStorage(resume?: boolean): Promise<boolean>;
+      moveCategory(name: "models" | "components" | "cache"): Promise<boolean>;
+      onCoreReady(callback: (info: Connection) => void): void;
+      openSoundSettings(): Promise<void>;
+      openMicrophoneSettings(): Promise<void>;
       openUpdate(): Promise<void>;
       installUpdate(): Promise<void>;
       saveFeedback(description: string): Promise<boolean>;
@@ -437,6 +474,10 @@ async function errorFrom(
   return new Error(fallback);
 }
 let connection: Connection | undefined;
+let watchesCore = false;
+export async function restartSetupBackend() {
+  connection = validateConnection(await window.wiley.restartSetupBackend());
+}
 function readyConnection(): Connection {
   if (!connection)
     throw new Error(
@@ -448,14 +489,20 @@ export async function init() {
   connection = undefined;
   if (!window.wiley)
     throw new Error("Запустите установленную программу WileyAI.");
+  if (!watchesCore && window.wiley.onCoreReady) {
+    watchesCore = true;
+    window.wiley.onCoreReady((info) => {
+      connection = validateConnection(info);
+    });
+  }
   connection = validateConnection(await window.wiley.connection());
 }
-export async function request<T = unknown>(
+async function authenticatedRequest(
   route: string,
-  method = "GET",
+  method: string,
   body?: unknown,
   signal?: AbortSignal,
-): Promise<T> {
+) {
   const connection = readyConnection();
   const multipart = body instanceof FormData;
   const response = await fetch(connection.url + route, {
@@ -471,6 +518,22 @@ export async function request<T = unknown>(
     signal,
   });
   if (!response.ok) throw await errorFrom(response);
+  return response;
+}
+export async function binaryRequest(route: string, method: string, body: unknown, signal?: AbortSignal) {
+  const response = await authenticatedRequest(route, method, body, signal);
+  if (response.headers.get("Content-Type")?.split(";")[0] !== "application/octet-stream") {
+    throw new Error("Локальное ядро не вернуло файл.");
+  }
+  return { blob: await response.blob(), headers: response.headers };
+}
+export async function request<T = unknown>(
+  route: string,
+  method = "GET",
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
+  const response = await authenticatedRequest(route, method, body, signal);
   if (response.status === 204) return undefined as T;
   const text = await response.text();
   if (!text) return undefined as T;
@@ -490,12 +553,28 @@ export async function audioRequest(
   session_id?: string,
   cloud?: CloudOptions,
   conversion?: Pick<Settings, "openvoice_enabled" | "openvoice_voice">,
+  setupPhase?: (phase: string) => void,
 ): Promise<Blob> {
   const connection = readyConnection();
   signal.throwIfAborted();
-  const cooldownKey = JSON.stringify([connection.url, engine, cloud?.tts_base_url, cloud?.tts_model]);
+  const cooldownKey = JSON.stringify([
+    connection.url,
+    engine,
+    cloud?.tts_base_url,
+    cloud?.tts_model,
+  ]);
   speechCooldown.check(cooldownKey);
   const request_id = crypto.randomUUID();
+  const progress = new AbortController();
+  async function watchPhase() {
+    if (progress.signal.aborted || signal.aborted || !setupPhase) return;
+    try {
+      const { phase } = await request<{ phase?: string }>("/voice/setup-synthesis/" + request_id, "GET", undefined, progress.signal);
+      if (phase && !progress.signal.aborted && !signal.aborted) setupPhase(phase);
+    } catch { /* Progress is optional; the audio request reports its own error. */ }
+    if (!progress.signal.aborted) timer = setTimeout(() => void watchPhase(), 350);
+  }
+  let timer = setupPhase ? setTimeout(() => void watchPhase(), 150) : undefined;
   const cancel = () => {
     void request("/voice/stop", "POST", { request_id }).catch(() => {});
   };
@@ -515,27 +594,55 @@ export async function audioRequest(
         request_id,
         session_id,
         cloud,
+        setup_probe: Boolean(setupPhase),
         ...conversion,
       }),
       signal,
     });
     if (!response.ok) {
       const failure = await errorFrom(response, "Ошибка синтеза речи");
-      const wait = response.status === 429 ? retryAfterMs(response.headers.get("Retry-After")) : 0;
+      const wait =
+        response.status === 429
+          ? retryAfterMs(response.headers.get("Retry-After"))
+          : 0;
       if (response.status === 429) speechCooldown.limit(cooldownKey, wait);
-      throw new SpeechUnavailable(failure.message, wait, response.status === 429);
+      throw new SpeechUnavailable(
+        failure.message,
+        wait,
+        response.status === 429,
+      );
     }
     const actualDevice = response.headers.get("X-Wiley-TTS-Device");
     if (actualDevice === "cpu" || actualDevice === "cuda")
       onDevice?.(actualDevice);
     return await response.blob();
   } catch (error) {
-    if (error instanceof TypeError && !signal.aborted) throw new SpeechUnavailable("Не удалось связаться с сервисом озвучки. Текстовый ответ сохранён; разговор можно продолжить.");
+    if (error instanceof TypeError && !signal.aborted)
+      throw new SpeechUnavailable(
+        "Не удалось связаться с сервисом озвучки. Текстовый ответ сохранён; разговор можно продолжить.",
+      );
     throw error;
   } finally {
+    clearTimeout(timer);
+    progress.abort();
     signal.removeEventListener("abort", cancel);
   }
 }
+export type ModelDataPreview =
+  | { location: "local"; model: string }
+  | { location: "cloud"; model: string; ticket: string; account: string; destination: string };
+
+export function confirmModelData(preview: ModelDataPreview, contents: string): string | undefined {
+  if (preview.location === "local") return undefined;
+  if (!preview.ticket || !preview.destination) throw new Error("Не удалось определить назначение данных.");
+  const confirmed = window.confirm([
+    "Разрешить передачу данных внешней модели для одного ответа?",
+    preview.destination, preview.account + " · " + preview.model, "", contents,
+  ].join("\n"));
+  if (!confirmed) throw new Error("Передача модели отменена.");
+  return preview.ticket;
+}
+
 export async function stream(
   text: string,
   document_ids: string[],
@@ -543,13 +650,25 @@ export async function stream(
   onEvent: (event: {
     type: string;
     mode?: string;
-    action?: { action: string; status: string; target: string; display: string; spoken: string; details?: Record<string, unknown> };
+    action?: {
+      action: string;
+      status: string;
+      target: string;
+      display: string;
+      spoken: string;
+      details?: Record<string, unknown>;
+    };
     emotion?: import("./avatarBehavior").AvatarEmotion;
     gesture?: import("./avatarBehavior").AvatarGesture;
     text?: string;
     message?: Message;
     seconds?: number;
     interpretation_ms?: number;
+    stage?: "model" | "remote" | "generating" | "fallback" | "recovering" | "memorySearch" | "memoryConfirm";
+    code?: string;
+    retry_after?: number | null;
+    partial_saved?: boolean;
+    source?: string;
     model_begin_ms?: number;
     model_first_ms?: number;
     model_tier?: "manual" | "fast" | "selected" | "fast_unavailable";
@@ -565,12 +684,29 @@ export async function stream(
   full_document = false,
   recognition_id?: string,
   request_id: string = crypto.randomUUID(),
+  onStop?: (confirmed: boolean) => void,
 ) {
   const connection = readyConnection();
   let stopping: Promise<unknown> | undefined;
   const cancel = () => {
-    stopping = request("/chat/stop", "POST", { request_id }).catch(() => {});
+    if (!stopping) stopping = request("/chat/stop", "POST", { request_id })
+      .then(() => { if (signal.aborted) onStop?.(true); }, () => { if (signal.aborted) onStop?.(false); });
   };
+  const body = {
+    text, document_ids: [...document_ids], mode, web_search, request_id, conversation_id,
+    full_document, recognition_id, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+  };
+  let document_ticket: string | undefined;
+  if (body.document_ids.length) {
+    const preview = await request<ModelDataPreview & { files: { name: string; characters: number }[] }>(
+      "/documents/preflight", "POST", body, signal,
+    );
+    signal.throwIfAborted();
+    const files = preview.files.map(file => JSON.stringify(file.name) + " · " + file.characters + " симв.");
+    document_ticket = confirmModelData(preview,
+      ["Вопрос и выбранные файлы. Для полного чтения может потребоваться весь текст.", ...files].join("\n"));
+  }
+  signal.throwIfAborted();
   signal.addEventListener("abort", cancel, { once: true });
   try {
     const response = await fetch(connection.url + "/chat", {
@@ -579,17 +715,7 @@ export async function stream(
         Authorization: "Bearer " + connection.token,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({
-        text,
-        document_ids,
-        mode,
-        web_search,
-        request_id,
-        conversation_id,
-        full_document,
-        recognition_id,
-        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-      }),
+      body: JSON.stringify({ ...body, document_ticket }),
       signal,
     });
     if (!response.ok)

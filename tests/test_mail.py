@@ -125,7 +125,7 @@ def test_backup_v10_drafts_and_no_mail_bindings_or_inbox(tmp_path):
     with store.db() as db: db.execute("INSERT INTO mail_bindings VALUES ('','binding','owner@example.test','epoch')")
     manager=Backups(store)
     archive=manager.export()
-    assert json.loads(archive)["version"]==11 and "mail_bindings" not in archive.decode()
+    assert json.loads(archive)["version"]==12 and "mail_bindings" not in archive.decode()
     assert parse(archive).data.mail_drafts[0].subject==item["subject"]
     other=Store(tmp_path/"other")
     backup=Backups(other)
@@ -264,12 +264,17 @@ async def test_model_suggestion_is_review_only_and_uses_selected_source(tmp_path
     extended=await mail.suggest(store,draft["id"],SuggestBody(expected_updated=draft["updated"],instructions="Короткий ответ"))
     assert extended["source_partial"] and extended["source_chars"]<=24000
     assert len(json.loads(prompts[-1]["content"])["original_message"]["text"])==extended["source_chars"]
-    store.save_settings(store.settings().model_copy(update={"provider":"compatible"}))
+    store.save_settings(store.settings().model_copy(update={"provider":"compatible", "base_url":"https://model.example.test/v1"}))
     count=len(prompts)
     with pytest.raises(ValueError,match="внешний сервер"):
         await mail.suggest(store,draft["id"],SuggestBody(expected_updated=draft["updated"],instructions="Ответ"))
     assert len(prompts)==count
-    cloud=await mail.suggest(store,draft["id"],SuggestBody(expected_updated=draft["updated"],instructions="Ответ",allow_cloud=True))
+    decision = SuggestBody(expected_updated=draft["updated"],instructions="Ответ",allow_cloud=True)
+    with pytest.raises(ValueError,match="внешний сервер"):
+        await mail.suggest(store,draft["id"],decision)
+    preview = await mail.suggestion_preview(store, draft["id"], decision)
+    assert preview["destination"] == "https://model.example.test/v1/chat/completions"
+    cloud=await mail.suggest(store,draft["id"], decision.model_copy(update={"consent_ticket":preview["ticket"]}))
     assert cloud["text"]
     store.save_settings(store.settings().model_copy(update={"provider":"ollama","base_url":"https://remote.example.test"}))
     count=len(prompts)

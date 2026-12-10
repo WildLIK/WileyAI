@@ -5,11 +5,14 @@ public final class VoiceTelemetryProbe {
     public static void main(String[] args){
         check(!VoiceTelemetry.snapshot().wakeRunning());
         VoiceTelemetry.wakeStarted();check(VoiceTelemetry.snapshot().wakeRunning());
-        VoiceTelemetry.Capture wake=VoiceTelemetry.captureOpened(VoiceTelemetry.WAKE);
+        VoiceTelemetry.Capture wake=VoiceTelemetry.reserveCapture(VoiceTelemetry.WAKE,100);
+        wake.started();
         check(VoiceTelemetry.snapshot().wakeCaptureActive()&&VoiceTelemetry.snapshot().captureCount()==1);
-        VoiceTelemetry.Capture speech=VoiceTelemetry.captureOpened(VoiceTelemetry.GIGA);
-        check(VoiceTelemetry.snapshot().captureCount()==2);
-        wake.close();wake.close();check(!VoiceTelemetry.snapshot().wakeCaptureActive()&&VoiceTelemetry.snapshot().captureCount()==1);
+        check(VoiceTelemetry.reserveCapture(VoiceTelemetry.GIGA,100)==null);
+        wake.close();
+        VoiceTelemetry.Capture speech=VoiceTelemetry.reserveCapture(VoiceTelemetry.GIGA,100);
+        speech.started();
+        wake.close();check(!VoiceTelemetry.snapshot().wakeCaptureActive()&&VoiceTelemetry.snapshot().captureCount()==1);
         speech.close();VoiceTelemetry.wakeStopped();check(!VoiceTelemetry.snapshot().wakeRunning()&&VoiceTelemetry.snapshot().captureCount()==0);
         PcmHandoff p=new PcmHandoff(4,8);p.append(new short[]{1,2,3,4},4);p.activate(2);p.append(new short[]{5,6,7},3);
         short[] b=new short[4];try{check(p.read(b,1)==2);check(p.read(b,1)==3);}catch(InterruptedException e){throw new AssertionError(e);}

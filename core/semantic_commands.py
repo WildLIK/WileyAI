@@ -246,7 +246,7 @@ async def route(settings, text, tools, check, *, index=None, strategy="all", rea
     ]
     try:
         async with asyncio.timeout(20):
-            raw = await providers.structured(settings.model_copy(update={"temperature": 0}), [{"role": "system", "content": prompt}, {"role": "user", "content": text}], schema, max_chars=3000)
+            raw = await providers.structured(settings.model_copy(update={"temperature": 0}), [{"role": "system", "content": prompt}, {"role": "user", "content": text}], schema, max_chars=3000, private_context_root=tools.store.root)
         await check()
         decision = Decision.model_validate(json.loads(raw, object_pairs_hook=intents.unique_keys))
         registry.validate(decision, {item["id"] for item in catalog}, allowed)

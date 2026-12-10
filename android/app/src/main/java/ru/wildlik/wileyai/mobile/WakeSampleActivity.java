@@ -37,6 +37,7 @@ public final class WakeSampleActivity extends Activity {
     private volatile boolean recording,cancelled,finishRequested;
     private volatile int generation;
     private MediaPlayer player;
+    private VoiceOutput output;
 
     @Override public void onCreate(Bundle state){
         super.onCreate(state);
@@ -103,7 +104,7 @@ public final class WakeSampleActivity extends Activity {
         setContentView(study?scroll:root);
     }
     private boolean audioInUse(){return recording||exporting||AUDIO_LEASE.get()!=null;}
-    private void releaseAudio(){if(AUDIO_LEASE.compareAndSet(this,null))HandsFreeService.resumeExternal();}
+    private void releaseAudio(){if(AUDIO_LEASE.compareAndSet(this,null))HandsFreeService.resumeExternal(this);}
     private static String sessionSummary(WakeStudySessions.Entry entry) {
         String last=entry.lastRecorded==0?"Записей пока нет":
             java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT,java.text.DateFormat.SHORT)
@@ -255,18 +256,24 @@ public final class WakeSampleActivity extends Activity {
         if(recording||HandsFreeService.answering()||!AUDIO_LEASE.compareAndSet(null,this))return;
         recording=true;cancelled=false;finishRequested=false;int ticket=++generation;
         status.setText("Подготавливаю микрофон…");
-        HandsFreeService.pauseExternal(()->{
+        if (!HandsFreeService.pauseExternal(this,this,()->{
             if(cancelled||ticket!=generation||isFinishing()||isDestroyed()){recording=false;releaseAudio();return;}
             new Thread(()->capture(ticket,phrase,mode,label,seconds,currentSession,role),"wake-sample").start();
-        });
+        })) {
+            recording=false; releaseAudio(); status.setText("Микрофон занят. Повторите после окончания сеанса.");
+        }
     }
     private void capture(int ticket,String phrase,String mode,int label,int seconds,WakeStudy.Session currentSession,String role){
         AudioRecord a=null;VoiceTelemetry.Capture telemetry=null;String error=null;
+        AudioRouteManager.Watch watch=null;
+        java.util.concurrent.atomic.AtomicBoolean interrupted=new java.util.concurrent.atomic.AtomicBoolean();
         ByteArrayOutputStream out=new ByteArrayOutputStream();
         short[] block=new short[1024];byte[] bytes=new byte[2048];
         int total=0;long recordedAt=System.currentTimeMillis();
         try{
             if(checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)throw new SecurityException();
+            telemetry=VoiceTelemetry.reserveCapture(VoiceTelemetry.SAMPLE,android.os.SystemClock.elapsedRealtime());
+            if(telemetry==null||AudioRouteManager.microphoneUnavailable(this))throw new IOException();
             int min=AudioRecord.getMinBufferSize(RATE,AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT);
             if(min<=0)throw new IOException();
             a=new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION,RATE,AudioFormat.CHANNEL_IN_MONO,
@@ -274,10 +281,15 @@ public final class WakeSampleActivity extends Activity {
             if(cancelled||finishRequested||a.getState()!=AudioRecord.STATE_INITIALIZED)throw new IOException();
             a.startRecording();
             if(a.getRecordingState()!=AudioRecord.RECORDSTATE_RECORDING)throw new IOException();
-            telemetry=VoiceTelemetry.captureOpened(VoiceTelemetry.SAMPLE);
+            telemetry.started();
+            AudioRecord active=a;
+            watch=AudioRouteManager.watchCapture(this,telemetry,active,()->{
+                interrupted.set(true);
+                try { active.stop(); } catch (RuntimeException ignored) {}
+            });
             DiagnosticLog.event(DiagnosticJournal.Event.AUDIO_RECORD_COUNT,VoiceTelemetry.snapshot().captureCount());
             runOnUiThread(()->{if(ticket==generation&&!cancelled&&!finishRequested)status.setText("Идёт запись — говорите сейчас");});
-            while(!cancelled&&!finishRequested&&total<RATE*seconds){
+            while(!cancelled&&!finishRequested&&!interrupted.get()&&total<RATE*seconds){
                 int count=a.read(block,0,Math.min(block.length,RATE*seconds-total));
                 if(count<=0){if(cancelled||finishRequested)break;throw new IOException();}
                 for(int i=0;i<count;i++){bytes[i*2]=(byte)block[i];bytes[i*2+1]=(byte)(block[i]>>8);}
@@ -285,10 +297,12 @@ public final class WakeSampleActivity extends Activity {
             }
         }catch(Exception e){if(!cancelled&&!finishRequested)error="Не удалось записать образец. Проверьте микрофон.";}
         finally{
+            if(watch!=null)watch.close();
             if(a!=null){try{a.stop();}catch(IllegalStateException ignored){}a.release();}
             if(telemetry!=null){telemetry.close();DiagnosticLog.event(DiagnosticJournal.Event.AUDIO_RECORD_COUNT,VoiceTelemetry.snapshot().captureCount());}
             recorder=null;
         }
+        if(interrupted.get())error="Запись прервана из-за звонка или смены микрофона.";
         try{
             if(!cancelled&&error==null){
                 if(total<(study?WakeStudy.MIN_SAMPLES:1))error="Запись слишком короткая.";
@@ -352,22 +366,24 @@ public final class WakeSampleActivity extends Activity {
         if(audioInUse()||HandsFreeService.answering()||!AUDIO_LEASE.compareAndSet(null,this))return;
         int ticket=++generation;
         status.setText("Подготавливаю воспроизведение…");
-        HandsFreeService.pauseExternal(()->{
-            if(ticket!=generation||isFinishing()||isDestroyed()){releaseAudio();return;}
+        output=VoiceOutput.request(this,"SAMPLE_PREVIEW",()->{
+            if(ticket!=generation||isFinishing()||isDestroyed()){stopPlayer();return;}
             try{
                 MediaPlayer m=new MediaPlayer();player=m;
+                m.setAudioAttributes(VoiceOutput.SPEECH);
                 m.setDataSource(wav.getAbsolutePath());
-                m.setOnCompletionListener(x->stopPlayer());
-                m.setOnErrorListener((x,what,extra)->{stopPlayer();return true;});
+                m.setOnCompletionListener(x->{if(x==player)stopPlayer();});
+                m.setOnErrorListener((x,what,extra)->{if(x==player)stopPlayer();return true;});
                 m.prepare();m.start();status.setText("Воспроизвожу образец");
             }catch(Exception e){stopPlayer();releaseAudio();status.setText("Не удалось прослушать образец.");}
-        });
+        },reason->{stopPlayer();status.setText("Воспроизведение прервано или аудиовыход занят.");});
     }
     private void stopPlayer(){
         MediaPlayer p=player;player=null;
-        if(p==null)return;
-        try{p.stop();}catch(IllegalStateException ignored){}
-        p.release();releaseAudio();if(status!=null)status.setText("Готово");
+        if(p==null&&output==null)return;
+        if(p!=null){try{p.stop();}catch(IllegalStateException ignored){}p.release();}
+        if(output!=null){output.close();output=null;}
+        releaseAudio();if(status!=null)status.setText("Готово");
     }
     private void export(){
         if(audioInUse()||samples().length==0){status.setText("Сначала завершите запись и запишите хотя бы один образец.");return;}

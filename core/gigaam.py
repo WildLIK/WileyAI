@@ -1,11 +1,12 @@
 """Local GigaAM v3 E2E RNN-T via ONNX; no Torch, account or runtime downloads."""
-import hashlib
 import importlib.util
 import io
 import json
 from pathlib import Path
 
 import httpx
+from .config import models_dir
+from .download_status import transfer
 
 
 MODEL_ID = "gigaam-v3"
@@ -27,7 +28,7 @@ MAX_SAMPLES = 16000 * 300
 
 
 def folder(root):
-    return Path(root) / "models/gigaam/v3-e2e-rnnt"
+    return models_dir(root) / "gigaam/v3-e2e-rnnt"
 
 
 def available():
@@ -45,38 +46,28 @@ def installed(root):
         return False
 
 
-def download(root, *, transport=None):
+def download(root, *, transport=None, progress=None):
     """Resume verified files, publish readiness only after the entire set succeeds.
 
     The caller serializes downloads. A failed attempt leaves the old selection
     and verified files intact; partial files never count as installed.
     """
     base = folder(root)
+    total = sum(entry[3] for entry in FILES.values())
+    completed = 0
     with httpx.Client(transport=transport, timeout=httpx.Timeout(180, connect=30), follow_redirects=True) as client:
         for path, (repo, revision, name, size, digest) in FILES.items():
             target = base / path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if target.is_file() and target.stat().st_size == size:
-                with target.open("rb") as source:
-                    if hashlib.file_digest(source, "sha256").hexdigest() == digest:
-                        continue
-            partial = target.with_suffix(target.suffix + ".part")
+            suffix = f"/{repo}/resolve/{revision}/{name}"
+            sources = tuple(host + suffix for host in ("https://huggingface.co", "https://hf-mirror.com"))
+            def report(stage, done, _file_total, source):
+                if progress:
+                    progress(stage, completed + done, total, path, source)
             try:
-                received, checksum = 0, hashlib.sha256()
-                with client.stream("GET", f"https://huggingface.co/{repo}/resolve/{revision}/{name}") as response:
-                    response.raise_for_status()
-                    with partial.open("wb") as output:
-                        for block in response.iter_bytes(1024 * 1024):
-                            received += len(block)
-                            if received > size:
-                                raise ValueError("Файл GigaAM превышает ожидаемый размер. Повторите загрузку.")
-                            checksum.update(block)
-                            output.write(block)
-                if received != size or checksum.hexdigest() != digest:
-                    raise ValueError("Контрольная сумма GigaAM не совпала. Повторите загрузку.")
-                partial.replace(target)
-            finally:
-                partial.unlink(missing_ok=True)
+                transfer(client, target, sources, size=size, digest=digest, limit=size, report=report)
+            except ValueError as error:
+                raise ValueError(f"Проверка файла GigaAM не пройдена: {error}") from error
+            completed += size
     marker = base / "ready.part"
     marker.write_text(json.dumps({"model": REVISION, "vad": VAD_REVISION}), encoding="utf-8")
     marker.replace(base / "ready.json")

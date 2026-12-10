@@ -45,6 +45,8 @@ final class GigaAmSession implements AutoCloseable {
     private long handle, version, idleVersion, loads, attempts, unloads, finishedAt;
     private long idleMillis;
     private int pending;
+    private long lastDecodeAt;
+    private boolean recentReuse;
     private Model loaded;
     private String desired = "", evict = "", lastUnload = "none";
     private Ticket active;
@@ -121,7 +123,16 @@ final class GigaAmSession implements AutoCloseable {
             synchronized (gate) { stopped |= t.cancelled.get() || t.version != version || closed; eviction = closed ? "session_closed" : evict; evict = ""; }
             try { if (!eviction.isEmpty()) unload(eviction); after = memory.read().available(); }
             catch (Throwable cleanup) { if (error == null) error = cleanup; }
-            synchronized (gate) { if (active == t) active = null; pending--; finishedAt = System.nanoTime(); scheduleIdle(); }
+            synchronized (gate) {
+                if (active == t) active = null;
+                pending--;
+                finishedAt = System.nanoTime();
+                if (error == null && !stopped) {
+                    recentReuse = lastDecodeAt != 0 && finishedAt - lastDecodeAt <= TimeUnit.SECONDS.toNanos(90);
+                    lastDecodeAt = finishedAt;
+                }
+                scheduleIdle();
+            }
             Metrics metrics = new Metrics(cold, error != null ? "failed" : stopped ? "stopped" : "completed", loads, attempts, unloads, lastUnload,
                 ms(load), ms(decode), ms(started - t.submitted), ms(System.nanoTime() - t.submitted), audioMs,
                 audioMs > 0 ? Math.round(ms(decode) / audioMs * 100.0) / 100.0 : 0, before, after);
@@ -130,6 +141,18 @@ final class GigaAmSession implements AutoCloseable {
         }
     }
     /** Weights-only preparation: no decode, no audio; a silent way to warm the recognizer. */
+    boolean prepareIfIdle(Model model) {
+        synchronized (gate) {
+            if (closed || pending != 0 || active != null || loaded != null) return false;
+            prepare(model);
+            return true;
+        }
+    }
+
+    boolean reusedRecently() {
+        synchronized (gate) { return recentReuse && System.nanoTime() - lastDecodeAt <= TimeUnit.MINUTES.toNanos(15); }
+    }
+
     Ticket prepare(Model model) {
         synchronized (gate) {
             Ticket ticket = new Ticket(version);

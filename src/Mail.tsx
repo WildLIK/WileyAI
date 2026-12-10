@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { scopedRequest, errorText } from "./api";
+import { scopedRequest, confirmModelData, errorText, type ModelDataPreview } from "./api";
 import { poll } from "./polling";
 import { ProcessStatus } from "./ProcessStatus";
 import { MailSend } from "./MailSend";
@@ -1142,16 +1142,16 @@ function MailContent({
                 void run(async (signal) => {
                   setGenerating(true);
                   setProposal(null);
-                  const result = await request<Proposal>(
-                    "/mail/drafts/" + selected!.id + "/suggest",
-                    "POST",
-                    {
-                      expected_updated: selected!.updated,
-                      instructions,
-                      allow_cloud: status?.model_location === "cloud",
-                    },
-                    signal,
-                  );
+                  const draftPath = "/mail/drafts/" + selected!.id;
+                  const input = { expected_updated: selected!.updated, instructions };
+                  const preview = await request<ModelDataPreview>(draftPath + "/suggest-preview", "POST", input, signal);
+                  signal.throwIfAborted();
+                  const contents = selected!.source_message_id
+                    ? "Инструкция, тема, текст черновика и исходное письмо."
+                    : "Инструкция, тема и текст черновика.";
+                  const ticket = confirmModelData(preview, contents);
+                  const result = await request<Proposal>(draftPath + "/suggest", "POST",
+                    { ...input, allow_cloud: Boolean(ticket), consent_ticket: ticket }, signal);
                   if (mounted.current && !signal.aborted) setProposal(result);
                 })
               }

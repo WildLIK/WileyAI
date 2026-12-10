@@ -21,8 +21,24 @@ export class Microphone implements Capture {
   constructor(
     deviceId = "",
     private music = false,
+    private rawDiagnostic = false,
   ) {
     this.deviceId = deviceId;
+  }
+  captureInfo() {
+    const track = this.stream?.getAudioTracks()[0];
+    return (
+      track && {
+        label: track.label,
+        muted: track.muted,
+        enabled: track.enabled,
+        matchesSelection:
+          !this.deviceId || track.getSettings().deviceId === this.deviceId,
+        deviceRate: track.getSettings().sampleRate,
+        pcmRate: this.sampleRate,
+        context: this.context?.state,
+      }
+    );
   }
 
   async start(
@@ -31,9 +47,18 @@ export class Microphone implements Capture {
   ) {
     const generation = ++this.generation;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia(
-        microphoneConstraints(this.deviceId, this.music),
-      );
+      const constraints = this.rawDiagnostic
+        ? {
+            audio: {
+              ...(this.deviceId ? { deviceId: { exact: this.deviceId } } : {}),
+              channelCount: 1,
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: false,
+            },
+          }
+        : microphoneConstraints(this.deviceId, this.music);
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
       if (generation !== this.generation) {
         stream.getTracks().forEach((track) => track.stop());
         return;

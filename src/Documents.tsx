@@ -8,7 +8,7 @@ type Page = {
   search_mode?: string;
   notice?: string;
 };
-type Preview = { document: Doc; text: string; offset: number; total: number };
+type Preview = { document: Doc; digest: string; text: string; offset: number; total: number };
 
 export function DocumentPanel({
   conversationId,
@@ -148,7 +148,7 @@ export function DocumentPanel({
       </div>
       <p className="help">
         При отправке вопроса модель получает фрагменты выбранных файлов. Поиск и
-        просмотр работают локально. TXT, MD, CSV, текстовые PDF и DOCX; до 15
+        просмотр работают локально. TXT, MD, JSON, CSV, текстовые PDF и DOCX до 15
         МБ. Сканам нужен OCR, который пока не подключён.
       </p>
       {data.notice && (
@@ -187,7 +187,7 @@ export function DocumentPanel({
           <input
             ref={fileInput}
             type="file"
-            accept=".txt,.md,.csv,.pdf,.docx"
+            accept=".txt,.md,.json,.csv,.pdf,.docx"
             required
             disabled={disabled || working}
             onChange={(event) => setFile(event.target.files?.[0] || null)}
@@ -271,6 +271,22 @@ export function DocumentPanel({
             {preview.offset + preview.text.length} из {preview.total}
           </p>
           <pre>{preview.text}</pre>
+          <label>
+            Обновить из файла с тем же именем
+            <input type="file" accept=".txt,.md,.json,.csv,.pdf,.docx" disabled={working || disabled}
+              onChange={event => {
+                const replacement = event.currentTarget.files?.[0];
+                event.currentTarget.value = "";
+                if (!replacement) return;
+                void run(async () => {
+                  const form = new FormData();
+                  form.append("file", replacement);
+                  await request(`/documents/${preview.document.id}/text?expected=${preview.digest}`, "PUT", form);
+                  await read(preview.document);
+                  setNotice("Текст и поисковый индекс обновлены");
+                });
+              }} />
+          </label>
           <div className="button-row">
             <button
               className="outline"

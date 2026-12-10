@@ -13,7 +13,10 @@ from core import components
 
 @pytest.fixture(autouse=True)
 def no_legacy_runtime(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     monkeypatch.setattr(components, "PROJECT", tmp_path)
+    monkeypatch.setattr(components.shutil, "which", lambda name: None)
+    monkeypatch.setattr(components, "require_space", lambda path, minimum: None)
 
 
 def archive(files):
@@ -100,3 +103,32 @@ def test_failed_package_install_does_not_publish_partial_libraries(tmp_path, mon
     asyncio.run(run())
     assert install.job["state"] == "error"
     assert components.component_directory(tmp_path, "piper") is None
+
+
+def test_voice_download_pause_retry_and_cancel(tmp_path, monkeypatch):
+    install = components.Components(tmp_path)
+    calls = []
+
+    async def download(*args, voice_progress):
+        assert voice_progress
+        calls.append(args[-1])
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(install, "command", download)
+
+    async def run():
+        with pytest.raises(ValueError, match="Неизвестная"):
+            install.start_voice("unknown")
+        install.start_voice("tiny")
+        await asyncio.sleep(0)
+        with pytest.raises(ValueError, match="Дождитесь"):
+            install.start_voice("base")
+        await install.cancel(pause=True)
+        assert install.job["state"] == "paused"
+        install.start_voice("tiny")
+        await asyncio.sleep(0)
+        await install.cancel()
+        assert install.job["state"] == "cancelled"
+
+    asyncio.run(run())
+    assert calls == ["tiny", "tiny"]

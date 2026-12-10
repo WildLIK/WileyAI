@@ -50,7 +50,10 @@ class Workflows:
         value = re.sub(r"^пожалуйста[, ]+", "", value, flags=re.I)
         value = re.sub(r",? пожалуйста[.!]*$", "", value, flags=re.I).rstrip(".!")
         normalized = value.casefold().replace("ё", "е")
-        read_query = re.fullmatch(r"(?:покажи|список|покажи список|какие у меня) (?:все )?(?:задачи|задач|напоминания|напоминаний)", normalized.rstrip("?"))
+        question = normalized.rstrip("?")
+        overdue = question in {"какие задачи просрочены", "покажи просроченные задачи", "какие у меня просроченные задачи"}
+        read_query = overdue or question in {"что у меня осталось", "какие задачи остались"} or re.fullmatch(
+            r"(?:покажи|список|покажи список|какие у меня) (?:все )?(?:задачи|задач|напоминания|напоминаний)", question)
         # Questions about commands, quoted examples and negative sentences are not actions.
         if ("?" in value and not read_query) or value.startswith(('"', '«', '“')) or normalized.startswith("не "):
             if state.get("last_task") and normalized in {"а если я буду занят?", "а если я буду занята?"}:
@@ -105,10 +108,15 @@ class Workflows:
             return Result(f"Создал заметку «{item['title']}». Она доступна в разделе «Заметки».", ["notes"])
 
         if read_query:
-            items = [item for item in self.store.list("tasks", 500) if not item["done"]]
-            items.sort(key=lambda item: item["due"] or "9999")
+            cutoff = now.isoformat() if overdue else None
+            with self.store.db() as db:
+                items = db.execute("""SELECT kind,title,due,recurrence FROM tasks WHERE scope_id=? AND done=0
+                    AND (? IS NULL OR (kind='todo' AND julianday(due)<julianday(?)))
+                    ORDER BY due IS NULL, julianday(due),created,id LIMIT 9""",
+                    (self.store.scope_id,cutoff,cutoff)).fetchall()
+            items = [dict(row) for row in items]
             if not items:
-                return Result("Незавершённых задач и напоминаний пока нет.")
+                return Result("Просроченных задач нет." if overdue else "Незавершённых задач и напоминаний пока нет.")
             lines = []
             for item in items[:8]:
                 due = datetime.fromisoformat(item["due"]).astimezone(zone_info) if item["due"] else None
@@ -116,7 +124,7 @@ class Workflows:
                 lines.append(f"{LABELS[item['kind']]}: {item['title']}" + (f" — {describe_due(due)}" if due else "") + repeat)
             return Result("\n".join(lines) + ("\nОстальные записи — в разделе «Задачи»." if len(items) > 8 else ""))
 
-        create = re.fullmatch(r"(напомни(?: мне)?|создай напоминание|(?:создай|добавь) задачу|добавь в список дел|(?:поставь|запусти|установи) таймер|(?:поставь|установи) будильник)\s*[:,—-]?\s*(.*)", value, re.I)
+        create = re.fullmatch(r"(напомни(?: мне)?|создай напоминание|(?:создай|добавь|запомни) задачу\b|добавь в список дел|(?:поставь|запусти|установи) таймер|(?:поставь|установи) будильник)\s*[:,—-]?\s*(.*)", value, re.I)
         if create:
             state.pop("task_choice", None)
             verb = create[1].casefold()

@@ -1,0 +1,23 @@
+{
+  "password": "\u0422\u0435\u0301\u0441\u0442\u043e\u0432\u044b\u0439 \u043f\u0430\u0440\u043e\u043b\u044c \uff11\uff12\uff13",
+  "envelope": {
+    "format": "wileyai-memory",
+    "version": 1,
+    "salt": "AAECAwQFBgcICQoLDA0ODw==",
+    "nonce": "ICEiIyQlJicoKSor",
+    "ciphertext": "qki1jE36Fvyu4R63nESZWn3XFGTFUZRP5DfbX19LfN2XUJsPzPi/B/rq5QZPkg2WdTaIkKaosCQrVYfskT12fMg/FBwby8C0IhkrB/jG66ezQTDqUwdQ9U5jCrDUjwbSMaUwPZXFUyCbrD10ZlwFiS/pvPEeBwWdQkrcF+Gh2oKHnka50iVV+H+JZg/wc2KwDY+y7ptFZ1d6BRyu/LCDFjpm1AbBCDPTo6PaWlfwJhnWOp1wkfGsNnpkbpsEBp9a01S83Q7T2KfdAxRPEexU2rGthF1rk+UibDyshycFtWpVdtJSE0A5hk8q/lmCv4s2PILQPBssrsusmvtQ5m/mxFh/RE6+QzUHeegV9n3G3Pq4hLGZVTNdQYNsLoE="
+  },
+  "payload": {
+    "records": [
+      {
+        "id": "11111111-1111-4111-8111-111111111111",
+        "text": "Альтаир 🌿 использует протокол Т",
+        "category": "project",
+        "created_at": 1790000123000,
+        "updated_at": 1790000456000,
+        "priority": 1
+      }
+    ],
+    "deleted": ["22222222-2222-4222-8222-222222222222"]
+  }
+}

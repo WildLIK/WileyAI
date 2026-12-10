@@ -164,7 +164,7 @@ def test_backup_current_roundtrip_scopes_and_v1_conversion(tmp_path):
     source.for_chat(a["id"]).add_memory("Первый факт")
     source.for_chat(c["id"]).add_memory("Другой факт")
     archive = Backups(source).export()
-    assert json.loads(archive)["version"] == 11
+    assert json.loads(archive)["version"] == 12
     target = Store(tmp_path / "target")
     manager = Backups(target)
     manager.restore(manager.preview(archive)["ticket"])
@@ -184,11 +184,14 @@ def test_backup_current_roundtrip_scopes_and_v1_conversion(tmp_path):
 
 def test_api_model_never_receives_other_chat_history_or_general_memory_in_project(tmp_path, monkeypatch):
     captured = []
-    async def chat(config, messages):
+    async def chat(config, messages, **options):
         captured.append(messages)
         yield "Ответ"
     monkeypatch.setattr(providers, "chat", chat)
     monkeypatch.setattr(providers, "get_key", lambda settings: "")
+    async def verified_local(settings, root):
+        return True
+    monkeypatch.setattr("core.memory_privacy.verified_local", verified_local)
     token = "chat-spaces-test-0123456789abcdef"
     with TestClient(create_app(tmp_path, token), headers={"Authorization": "Bearer " + token}) as api:
         general = api.get("/conversations").json()[0]
@@ -200,10 +203,10 @@ def test_api_model_never_receives_other_chat_history_or_general_memory_in_projec
         api.post("/chat", json={"text": "СЕКРЕТ-ИСТОРИИ-ПЕРВОГО-ЧАТА", "conversation_id": first["id"]})
         doc = api.post("/documents?conversation_id=" + first["id"], files={"file": ("secret.txt", b"PRIVATE-FIRST-DOC")}).json()
         assert api.post("/chat", json={"text": "Что помнишь?", "conversation_id": second["id"], "document_ids": [doc["id"]]}).status_code == 400
-        api.post("/chat", json={"text": "Что помнишь?", "conversation_id": second["id"]})
+        api.post("/chat", json={"text": "Какой код был сохранён?", "conversation_id": second["id"]})
         payload = str(captured[-1])
         assert "КОД-ПРОЕКТА" in payload
         assert "СЕКРЕТ-ОБЩИЙ" not in payload and "СЕКРЕТ-ИСТОРИИ" not in payload and "PRIVATE-FIRST-DOC" not in payload
         assert len(api.get("/messages?conversation_id=" + second["id"]).json()) == 2
-        api.post("/chat", json={"text": "Обычный разговор", "conversation_id": general["id"]})
+        api.post("/chat", json={"text": "Где общий пароль для демонстрации?", "conversation_id": general["id"]})
         assert "КОД-ПРОЕКТА" not in str(captured[-1]) and "СЕКРЕТ-ОБЩИЙ" in str(captured[-1])

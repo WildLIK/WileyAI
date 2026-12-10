@@ -26,6 +26,12 @@ final class WakeEngine {
     private volatile boolean cancelled, closed; private volatile int generation; private volatile AudioRecord recorder; private volatile PcmHandoff handoff; private final List<Runnable> paused = new ArrayList<>();
     WakeEngine(Context context) { this.context = context.getApplicationContext(); }
     boolean busy() { return busy.get(); }
+    boolean clientSilenced() {
+        AudioRecord active = recorder;
+        return active != null && AudioRouteManager.clientSilenced(active);
+    }
+    int inputDevice() { return AudioRouteManager.routedInput(recorder); }
+    String inputRoute() { return AudioRouteManager.describeMicRoute(recorder); }
     void start(Path path, String phrase, Runnable listening, Consumer<Boolean> detected, Consumer<String> error) {
         start(path, phrase, listening, false, (event, pcm) -> detected.accept(event.conversation()), error, () -> {});
     }
@@ -77,12 +83,14 @@ final class WakeEngine {
             stage = 2;
             int minimum = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
             if (minimum <= 0) throw new IllegalStateException();
+            capture = VoiceTelemetry.reserveCapture(VoiceTelemetry.WAKE, SystemClock.elapsedRealtime());
+            if (capture == null || cancelled) { stopReason = 8; return; }
             recorder = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(8192, minimum * 2));
             if (recorder.getState() != AudioRecord.STATE_INITIALIZED) throw new IllegalStateException();
             effects = AudioRouteManager.attachEffects(context, recorder, false);
             recorder.startRecording();
             if (recorder.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) throw new IllegalStateException();
-            capture = VoiceTelemetry.captureOpened(VoiceTelemetry.WAKE);
+            capture.started();
             stage = 3;
             DiagnosticLog.event(DiagnosticJournal.Event.AUDIO_RECORD_COUNT, VoiceTelemetry.snapshot().captureCount());
             DiagnosticLog.event(DiagnosticJournal.Event.WAKE_READY, 0);
@@ -105,6 +113,8 @@ final class WakeEngine {
                 try { n = recorder.read(buffer, 0, buffer.length); }
                 catch (IllegalStateException stopped) { if (cancelled) break; throw stopped; }
                 if (n <= 0) { if (cancelled) break; throw new IllegalStateException(); }
+                capture.wakeFrames(SystemClock.elapsedRealtime());
+                if (framesRead == 0) DiagnosticLog.lifecycle(DiagnosticJournal.Event.WAKE_FIRST_PCM, n);
                 framesRead += n;
                 heartbeatSamples += n;
                 if (heartbeatSamples >= 80000) {
@@ -228,7 +238,11 @@ final class WakeEngine {
             if (pcm != null) { if (delivered && failure == null && !cancelled) pcm.seal(); else pcm.close(); }
             if (handoff == pcm) handoff = null;
             AudioRecord audio = recorder; recorder = null;
-            if (audio != null) { try { audio.stop(); } catch (IllegalStateException ignored) {} audio.release(); }
+            if (audio != null) {
+                try { audio.stop(); } catch (IllegalStateException ignored) {}
+                audio.release();
+                DiagnosticLog.lifecycle(DiagnosticJournal.Event.WAKE_AUDIO_RELEASE,0);
+            }
             if (capture != null) { capture.close(); DiagnosticLog.event(DiagnosticJournal.Event.AUDIO_RECORD_COUNT, VoiceTelemetry.snapshot().captureCount()); }
             VoiceTelemetry.wakeStopped();
             DiagnosticLog.event(DiagnosticJournal.Event.WAKE_STOP_REASON, cancelled ? 1 : found ? 2 : stopReason);
@@ -263,11 +277,13 @@ final class WakeEngine {
                 if (cancelled) return;
                 stage=2;int minimum = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
                 if (minimum <= 0) throw new IllegalStateException();
+                capture = VoiceTelemetry.reserveCapture(VoiceTelemetry.WAKE, SystemClock.elapsedRealtime());
+                if (capture == null || cancelled) { stopReason = 8; return; }
                 recorder = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(8192, minimum * 2));
                 if (recorder.getState() != AudioRecord.STATE_INITIALIZED) throw new IllegalStateException();
                 effects = AudioRouteManager.attachEffects(context, recorder, false);
                 recorder.startRecording(); if (recorder.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) throw new IllegalStateException();
-                capture=VoiceTelemetry.captureOpened(VoiceTelemetry.WAKE);stage=3;DiagnosticLog.event(DiagnosticJournal.Event.AUDIO_RECORD_COUNT,VoiceTelemetry.snapshot().captureCount());DiagnosticLog.event(DiagnosticJournal.Event.WAKE_READY,0);
+                capture.started();stage=3;DiagnosticLog.event(DiagnosticJournal.Event.AUDIO_RECORD_COUNT,VoiceTelemetry.snapshot().captureCount());DiagnosticLog.event(DiagnosticJournal.Event.WAKE_READY,0);
                 main.post(() -> { if (!closed && !cancelled && generation == ticket) listening.run(); }); short[] buffer = new short[2048];
                 PcmRingBuffer preRoll = new PcmRingBuffer(PRE_ROLL_SAMPLES);
                 String micRoute = AudioRouteManager.describeMicRoute(recorder);
@@ -275,6 +291,8 @@ final class WakeEngine {
                 while (!cancelled) {
                     int n; try { n = recorder.read(buffer, 0, buffer.length); } catch (IllegalStateException stopped) { if (cancelled) break; throw stopped; }
                     if (n <= 0) { if (cancelled) break; throw new IllegalStateException(); }
+                    capture.wakeFrames(SystemClock.elapsedRealtime());
+                    if (framesRead == 0) DiagnosticLog.lifecycle(DiagnosticJournal.Event.WAKE_FIRST_PCM, n);
                     framesRead+=n; heartbeatSamples+=n;
                     if (heartbeatSamples >= 80000) {
                         DiagnosticLog.event(DiagnosticJournal.Event.WAKE_READ_SAMPLES,heartbeatSamples);
@@ -401,7 +419,12 @@ final class WakeEngine {
             }
             if (pcm != null) { if (delivered && failure == null && !cancelled) pcm.seal(); else pcm.close(); }
             if (handoff == pcm) handoff = null;
-            AudioRecord audio = recorder; recorder = null; if (audio != null) { try { audio.stop(); } catch (IllegalStateException ignored) {} audio.release(); }
+            AudioRecord audio = recorder; recorder = null;
+            if (audio != null) {
+                try { audio.stop(); } catch (IllegalStateException ignored) {}
+                audio.release();
+                DiagnosticLog.lifecycle(DiagnosticJournal.Event.WAKE_AUDIO_RELEASE,0);
+            }
             if(capture!=null){capture.close();DiagnosticLog.event(DiagnosticJournal.Event.AUDIO_RECORD_COUNT,VoiceTelemetry.snapshot().captureCount());}VoiceTelemetry.wakeStopped();DiagnosticLog.event(DiagnosticJournal.Event.WAKE_STOP_REASON,cancelled?1:found?2:stopReason);
             if(delivered)android.util.Log.i("WileyWake","handoff_capture_closed");
             WakeActivation event = candidate; boolean sent=delivered; String message = failure;

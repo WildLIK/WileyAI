@@ -17,6 +17,8 @@ import httpx
 
 from .document_library import Library
 from .document_summary import chunks
+from . import memory
+from .memory_privacy import verified_local
 from .storage import SOURCE_TEXT
 
 @lru_cache(maxsize=1)
@@ -99,8 +101,11 @@ class SemanticIndex:
             library = Library(scoped)
             library.check_chat(db)
             if kind in {"all", "memory"}:
-                for row in db.execute(f"SELECT m.*,{SOURCE_TEXT} FROM memories m WHERE m.scope_id=?" + only.format("m") + " ORDER BY m.id", (scoped.scope_id, *chosen)):
+                for row in db.execute(f"SELECT m.*,{SOURCE_TEXT} FROM memories m WHERE m.scope_id=? AND {memory.CURRENT}"
+                                      + only.format("m") + " ORDER BY m.id", (scoped.scope_id, *chosen)):
                     item = dict(row)
+                    if memory.contains_secret(item["content"]) or memory.contains_secret(item["entity"] or ""):
+                        continue
                     rows.append({"kind": "memory", "id": item["id"], "offset": 0, "text": item["content"], "item": item})
             if kind in {"all", "document"}:
                 where, args = library.visible()
@@ -134,7 +139,10 @@ class SemanticIndex:
         return configuration(settings) + ":" + digest(matched["digest"])
 
     async def embed(self, settings, texts):
-        async with httpx.AsyncClient(base_url=settings.embedding_base_url, timeout=60, trust_env=False) as http:
+        source = settings.model_copy(update={"provider": "ollama", "base_url": settings.embedding_base_url, "model": settings.embedding_model})
+        if not await verified_local(source, self.store.root):
+            raise ValueError("Локальный обработчик embeddings не подтверждён")
+        async with httpx.AsyncClient(base_url=settings.embedding_base_url, timeout=60, trust_env=False, follow_redirects=False) as http:
             # Do not silently truncate a chunk the index claims to represent.
             async with http.stream("POST", "/api/embed", json={"model": settings.embedding_model,
                     "input": texts, "truncate": False, "keep_alive": "1m"}) as response:
@@ -172,6 +180,7 @@ class SemanticIndex:
             return result
 
     def status(self, scoped):
+        scoped.purge_memory_vectors()
         settings = self.store.settings()
         rows = self.sources(scoped)
         with self.db() as db:
@@ -205,19 +214,26 @@ class SemanticIndex:
             if excess:
                 db.execute("DELETE FROM vectors WHERE rowid IN (SELECT rowid FROM vectors v WHERE NOT EXISTS (SELECT 1 FROM keep_hash k WHERE k.hash=v.hash) ORDER BY rowid LIMIT ?)", (excess,))
 
-    def write(self, key, batch, values):
-        with self.db() as db:
-            db.executemany("INSERT OR REPLACE INTO vectors VALUES (?,?,?)", [(key, row[0], struct.pack("<" + "f" * len(value), *value)) for row, value in zip(batch, values)])
+    def write(self, scoped, key, batch, values):
+        with scoped.db() as sources_db:
+            sources_db.execute("BEGIN IMMEDIATE")
+            memory.purge_vectors(sources_db, self.path)
+            current = {row["hash"] for row in self.sources(scoped, ids={item["id"] for item in batch})}
+            with self.db() as db:
+                db.executemany("INSERT OR REPLACE INTO vectors VALUES (?,?,?)",
+                    [(key, row["hash"], struct.pack("<" + "f" * len(value), *value))
+                     for row, value in zip(batch, values) if row["hash"] in current])
 
     async def rebuild(self, scoped):
         try:
             async with self.lock:
                 settings = await asyncio.to_thread(self.store.settings)
                 key = await self.model_key(settings)
+                await asyncio.to_thread(scoped.purge_memory_vectors)
                 rows = await asyncio.to_thread(self.sources, scoped)
                 cached = await asyncio.to_thread(self.cached, key, [row["hash"] for row in rows])
-                unique = {row["hash"]: row["input"] for row in rows if row["hash"] not in cached}
-                pending = list(unique.items())
+                unique = {row["hash"]: row for row in rows if row["hash"] not in cached}
+                pending = list(unique.values())
                 self.job.update(total=len(pending), text="Создаю локальный индекс…")
                 await asyncio.to_thread(self.reserve, settings, key, rows, len(pending))
                 for offset in range(0, len(pending), 8):
@@ -225,11 +241,11 @@ class SemanticIndex:
                     if not current.embedding_enabled or configuration(current) != configuration(settings):
                         raise ValueError("Настройки embeddings изменились. Повторите построение индекса")
                     batch = pending[offset:offset + 8]
-                    values = await self.embed(settings, [row[1] for row in batch])
+                    values = await self.embed(settings, [row["input"] for row in batch])
                     if cached and any(len(v) != len(next(iter(cached.values()))) for v in values):
                         raise ValueError("Размерность модели изменилась. Очистите и перестройте индекс")
-                    await asyncio.to_thread(self.write, key, batch, values)
-                    cached.update({row[0]: value for row, value in zip(batch, values)})
+                    await asyncio.to_thread(self.write, scoped, key, batch, values)
+                    cached.update({row["hash"]: value for row, value in zip(batch, values)})
                     self.job.update(completed=min(offset + 8, len(pending)))
                 self.job.update(state="done", text="Индекс построен. Изменённые документы и память потребуют обновления")
         except asyncio.CancelledError:
@@ -245,6 +261,7 @@ class SemanticIndex:
             key = await self.model_key(settings)
 
             def snapshot():
+                scoped.purge_memory_vectors()
                 rows = self.sources(scoped, kind, ids)
                 return rows, self.cached(key, [row["hash"] for row in rows])
 

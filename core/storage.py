@@ -10,6 +10,8 @@ import uuid
 from copy import copy
 
 from .config import Settings
+from . import memory
+from .memory_automation import filter_project_conflicts, observe
 from .memory import CATEGORIES, fingerprint, infer_category, normalized, search_expression, suggestions
 from .chatspaces import migrate as migrate_chats, LEGACY_CHAT
 from . import notifications
@@ -28,11 +30,35 @@ def now() -> str:
 
 # The memory's source message, only while it stays in the memory's own space (alias m = memories).
 SOURCE_TEXT = "(SELECT s.content FROM messages s JOIN conversations c ON c.id=s.conversation_id WHERE s.id=m.source_message_id AND COALESCE(c.project_id,'')=m.scope_id) AS source_text"
+UNSET = object()
+
+
+def _expiry(value):
+    if value is None:
+        return None
+    try:
+        instant = datetime.fromisoformat(value)
+        if instant.utcoffset() is None:
+            raise ValueError
+        return instant.astimezone(timezone.utc).isoformat()
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("Укажите срок актуальности с часовым поясом") from None
+
+
+def _visible_memory(row):
+    item = dict(row)
+    item.pop("entity_key", None)
+    if item.pop("automatic", False):
+        item["source_kind"] = "automatic"
+    if item.pop("expired", False):
+        item["status"] = "expired"
+    return item
 
 
 class Store:
     def __init__(self, root: Path):
         self.root = root
+        self.peer_id: str | None = None
         root.mkdir(parents=True, exist_ok=True)
         self.path = root / "wileyai.db"
         with self.db() as db:
@@ -40,6 +66,11 @@ class Store:
                 PRAGMA journal_mode=WAL;
                 CREATE TABLE IF NOT EXISTS config (id INTEGER PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, role TEXT NOT NULL, content TEXT NOT NULL, created TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS message_peers (message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, peer_id TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS message_peer_access ON message_peers(peer_id,message_id);
+                CREATE TRIGGER IF NOT EXISTS message_peer_delete AFTER DELETE ON messages BEGIN
+                    DELETE FROM message_peers WHERE message_id=OLD.id;
+                END;
                 CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, content TEXT NOT NULL, created TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS aliases (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, target TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, name TEXT NOT NULL, content TEXT NOT NULL, created TEXT NOT NULL);
@@ -72,9 +103,13 @@ class Store:
                     db.execute(f"ALTER TABLE memories ADD COLUMN {column} {definition}")
             for row in db.execute("SELECT * FROM memories WHERE fingerprint IS NULL").fetchall():
                 db.execute("UPDATE memories SET fingerprint=?,updated=?,category=? WHERE id=?", (fingerprint(row["content"]), row["created"], infer_category(row["content"]), row["id"]))
-            for row in db.execute("SELECT id,content FROM memories WHERE id NOT IN (SELECT id FROM memories_fts)").fetchall():
-                db.execute("INSERT INTO memories_fts VALUES (?,?)", (row["id"], normalized(row["content"])))
             migrate_chats(db)
+            db.execute("""CREATE TABLE IF NOT EXISTS peer_dialogue (conversation_id TEXT NOT NULL,
+                peer_id TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(conversation_id,peer_id))""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS peer_dialogue_delete AFTER DELETE ON conversations BEGIN
+                DELETE FROM peer_dialogue WHERE conversation_id=OLD.id;
+            END""")
+            memory.migrate(db)
             notifications.migrate(db)
             migrate_documents(db)
             if "document_context" not in {row["name"] for row in db.execute("PRAGMA table_info(messages)")}:
@@ -130,16 +165,32 @@ class Store:
     def patch_settings(self, changes: dict) -> Settings:
         return self.update_settings(lambda current: Settings.model_validate({**current.model_dump(), **changes}))
 
-    def list(self, table: str, limit: int = 100) -> list[dict]:
+    def list(self, table: str, limit: int = 100, *, for_generation: bool = False) -> list[dict]:
         if table not in {"messages", "memories", "aliases", "documents", "actions", "tasks", "notes", "notifications"}:
             raise ValueError("Unknown table")
         ordering = "name" if table == "aliases" else "created"
         where, args = ("WHERE conversation_id=?", (self.conversation_id,)) if table in {"messages", "documents"} else ("WHERE scope_id=?", (self.scope_id,)) if table in {"memories", "tasks", "notes"} else ("", ())
+        if table == "messages" and self.peer_id is not None:
+            where += " AND id IN (SELECT message_id FROM message_peers WHERE peer_id=?)"
+            args += (self.peer_id,)
+        if table == "messages" and for_generation:
+            where += " AND NOT EXISTS (SELECT 1 FROM memory_suppressed_sources s WHERE s.id=messages.id)"
         with self.db() as db:
             rows = db.execute(f"SELECT * FROM {table} {where} ORDER BY {ordering} DESC,rowid DESC LIMIT ?", (*args, limit)).fetchall()
         # Windows can assign the same timestamp to consecutive messages. Preserve
         # insertion order for ties, including when choosing the last dialogue turn.
         return [dict(row) for row in reversed(rows)]
+
+    def generation_history(self, limit: int) -> list[dict]:
+        return self.list("messages", limit, for_generation=True)
+
+    def history_allowed(self, ids):
+        with self.db() as db:
+            row = db.execute("""SELECT count(*) FROM messages m WHERE m.conversation_id=?
+                AND m.id IN (SELECT value FROM json_each(?))
+                AND NOT EXISTS (SELECT 1 FROM memory_suppressed_sources s WHERE s.id=m.id)""",
+                (self.conversation_id, json.dumps(ids))).fetchone()
+        return row[0] == len(ids)
 
     def add_message(self, role: str, content: str, memory_context: list[dict] | None = None, web_search: dict | None = None, document_context: list[dict] | None = None) -> dict:
         item = dict(id=uuid.uuid4().hex, role=role, content=content, created=now())
@@ -153,12 +204,16 @@ class Store:
             item["conversation_id"] = self.conversation_id
             first = not db.execute("SELECT 1 FROM messages WHERE conversation_id=?", (self.conversation_id,)).fetchone()
             db.execute("INSERT INTO messages (id,role,content,created,conversation_id) VALUES (:id,:role,:content,:created,:conversation_id)", item)
+            if self.peer_id:
+                db.execute("INSERT INTO message_peers VALUES (?,?)", (item["id"], self.peer_id))
             if fragments:
                 db.execute("UPDATE messages SET document_context=? WHERE id=?", (json.dumps(fragments, ensure_ascii=False), item["id"]))
                 item["document_context"] = fragments
             db.execute("UPDATE conversations SET updated=?,title=CASE WHEN title='Новый чат' AND ? AND ?='user' THEN ? ELSE title END WHERE id=?", (now(), int(first), role, " ".join(content.split())[:70] or "Новый чат", self.conversation_id))
             for memory in memory_context or []:
-                db.execute("INSERT OR IGNORE INTO message_memories SELECT ?,id,revision FROM memories WHERE id=? AND revision=? AND scope_id=?", (item["id"], memory["id"], memory["revision"], self.scope_id))
+                linked = db.execute("INSERT OR IGNORE INTO message_memories SELECT ?,id,revision FROM memories WHERE id=? AND revision=? AND scope_id=?", (item["id"], memory["id"], memory["revision"], self.scope_id))
+                if not linked.rowcount:
+                    db.execute("INSERT OR IGNORE INTO memory_suppressed_sources VALUES(?)", (item["id"],))
             item["memory_context"] = [dict(row) for row in db.execute("SELECT m.id,m.content,m.revision FROM memories m JOIN message_memories mm ON mm.memory_id=m.id AND mm.revision=m.revision WHERE mm.message_id=?", (item["id"],))]
             if web_search is not None:
                 db.execute("INSERT INTO web_searches VALUES (?,?,?,?,?,?)", (item["id"], web_search["query"], web_search["provider"], web_search["checked_at"], json.dumps(web_search["results"], ensure_ascii=False), int(web_search["partial"])))
@@ -166,6 +221,10 @@ class Store:
         return item
 
     def messages(self, limit: int = 250, around: str | None = None) -> list[dict]:
+        if self.peer_id is not None:
+            if around:
+                raise ValueError("Просмотр локального контекста недоступен с сопряжённого устройства.")
+            return self.list("messages", limit)
         with self.db() as db:
             db.execute("BEGIN")
             if around:
@@ -202,61 +261,183 @@ class Store:
         results = json.loads(row[0]) if row else []
         return results[index] if 0 <= index < len(results) else None
 
-    def _write_memory(self, db, content, category, pinned=False, source_message_id=None, item_id=None):
+    def _write_memory(self, db, content, category, pinned=False, source_message_id=None, item_id=None,
+                      *, status=None, expires_at=UNSET, entity=UNSET, expected_revision=None, source_kind=None,
+                      new_id=None, created_at=None, updated_at=None):
         self._check_scope(db)
         if source_message_id and not db.execute("SELECT 1 FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.id=? AND m.role='user' AND COALESCE(c.project_id,'')=?", (source_message_id, self.scope_id)).fetchone():
             raise ValueError("Источник памяти не принадлежит этому пространству")
+        if source_message_id and db.execute("SELECT 1 FROM memory_suppressed_sources WHERE id=?", (source_message_id,)).fetchone():
+            raise ValueError("Источник был исключён из памяти. Назовите факт заново.")
         content = content.strip()
         if not 1 <= len(content) <= 1200 or category not in CATEGORIES:
             raise ValueError("Запись памяти должна содержать от 1 до 1200 символов и допустимую категорию")
+        previous = db.execute("SELECT * FROM memories WHERE id=? AND scope_id=?", (item_id, self.scope_id)).fetchone() if item_id else None
+        if item_id and previous is None:
+            raise ValueError("Запись памяти уже удалена")
+        if expected_revision is not None and (not previous or expected_revision != previous["revision"]):
+            raise ValueError("Запись памяти изменилась. Откройте её заново")
+        status = status if status is not None else previous["status"] if previous else "active"
+        if status not in memory.STATES:
+            raise ValueError("Недопустимый статус записи памяти")
+        expires_at = _expiry(expires_at) if expires_at is not UNSET else previous["expires_at"] if previous else None
+        if entity is UNSET:
+            entity = previous["entity"] if previous else None
+        elif entity is not None:
+            entity = entity.strip() or None
+        if len(entity or "") > 120:
+            raise ValueError("Название сущности должно содержать не более 120 символов")
+        if memory.contains_secret(content) or memory.contains_secret(entity or ""):
+            raise ValueError("Пароли, токены и другие секреты нельзя сохранять в памяти")
         digest = fingerprint(content)
         existing = db.execute("SELECT * FROM memories WHERE fingerprint=? AND id!=? AND scope_id=?", (digest, item_id or "", self.scope_id)).fetchone()
-        if existing:
+        if existing and (not previous or digest != previous["fingerprint"]):
             if item_id:
                 raise ValueError("Такая запись памяти уже существует")
-            return dict(existing)
-        if item_id:
-            previous = db.execute("SELECT * FROM memories WHERE id=? AND scope_id=?", (item_id, self.scope_id)).fetchone()
-            if not previous:
-                raise ValueError("Запись памяти уже удалена")
-            revised = int(content != previous["content"] or category != previous["category"])
-            db.execute("UPDATE memories SET content=?,category=?,pinned=?,fingerprint=?,updated=?,revision=revision+? WHERE id=?", (content, category, int(pinned), digest, now(), revised, item_id))
+            return _visible_memory(existing)
+        timestamp = updated_at or now()
+        automatic = int(source_kind == "automatic")
+        if automatic:
+            source_kind = "candidate"
+        if previous:
+            own_edit = source_kind is None
+            source_message_id = source_message_id or previous["source_message_id"]
+            source_kind = source_kind or previous["source_kind"]
+            if content == previous["content"] and category == previous["category"]:
+                automatic = max(automatic, previous["automatic"])
+            elif own_edit and previous["source_kind"] in {"candidate", "explicit"}:
+                source_kind = "manual"
+                source_message_id = None
+            fields = (content, category, status, expires_at, entity, source_message_id, source_kind, automatic)
+            original = tuple(previous[name] for name in ("content", "category", "status", "expires_at", "entity", "source_message_id", "source_kind", "automatic"))
+            revision = previous["revision"] + int(fields != original)
+            db.execute("""UPDATE memories SET content=?,category=?,pinned=?,fingerprint=?,updated=?,revision=?,
+                status=?,expires_at=?,entity=?,entity_key=?,source_message_id=?,source_kind=?,automatic=? WHERE id=?""",
+                (content, category, int(pinned), digest, timestamp, revision, status, expires_at, entity,
+                 normalized(entity) if entity else None, source_message_id, source_kind, automatic, item_id))
         else:
-            item_id = uuid.uuid4().hex
-            db.execute("INSERT INTO memories (id,content,created,category,pinned,source_message_id,updated,fingerprint,scope_id) VALUES (?,?,?,?,?,?,?,?,?)", (item_id, content, now(), category, int(pinned), source_message_id, now(), digest, self.scope_id))
-        db.execute("DELETE FROM memories_fts WHERE id=?", (item_id,))
-        db.execute("INSERT INTO memories_fts VALUES (?,?)", (item_id, normalized(content)))
-        return dict(db.execute("SELECT * FROM memories WHERE id=?", (item_id,)).fetchone())
+            item_id = new_id or uuid.uuid4().hex
+            revision = 1
+            source_kind = source_kind or ("explicit" if source_message_id else "manual")
+            db.execute("""INSERT INTO memories (id,content,created,category,pinned,source_message_id,updated,fingerprint,scope_id,
+                status,expires_at,entity,entity_key,source_kind,automatic) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (item_id, content, created_at or timestamp, category, int(pinned), source_message_id, timestamp, digest, self.scope_id,
+                 status, expires_at, entity, normalized(entity) if entity else None, source_kind, automatic))
+        if not previous or revision != previous["revision"]:
+            db.execute("""INSERT INTO memory_revisions
+                (id,revision,content,category,status,pinned,expires_at,entity,source_message_id,source_kind,updated,automatic)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (item_id, revision, content, category, status, int(pinned), expires_at, entity, source_message_id, source_kind, timestamp, automatic))
+        else:
+            db.execute("UPDATE memory_revisions SET pinned=? WHERE id=? AND revision=?", (int(pinned), item_id, revision))
+        if not previous or content != previous["content"] or entity != previous["entity"]:
+            memory.write_index(db, item_id, content, entity)
+        return _visible_memory(db.execute(f"SELECT m.*,({memory.EXPIRED}) AS expired FROM memories m WHERE id=?", (item_id,)).fetchone())
 
     def _check_scope(self, db):
         if self.scope_id and not db.execute("SELECT 1 FROM projects WHERE id=?", (self.scope_id,)).fetchone():
             raise ValueError("Проект уже удалён")
 
-    def add_memory(self, content: str, category: str | None = None, pinned: bool = False, source_message_id: str | None = None) -> dict:
+    def add_memory(self, content: str, category: str | None = None, pinned: bool = False, source_message_id: str | None = None,
+                   *, expires_at: str | None = None, entity: str | None = None) -> dict:
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            return self._write_memory(db, content, category or infer_category(content), pinned, source_message_id)
+            return self._write_memory(db, content, category or infer_category(content), pinned, source_message_id, expires_at=expires_at, entity=entity)
 
-    def edit_memory(self, item_id: str, content: str, category: str | None, pinned: bool) -> dict:
+    def edit_memory(self, item_id: str, content: str, category: str | None, pinned: bool,
+                    *, status=None, expires_at=UNSET, entity=UNSET, expected_revision=None) -> dict:
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             previous = db.execute("SELECT category FROM memories WHERE id=? AND scope_id=?", (item_id, self.scope_id)).fetchone()
-            return self._write_memory(db, content, category or (previous[0] if previous else "fact"), pinned, item_id=item_id)
+            return self._write_memory(db, content, category or (previous[0] if previous else "fact"), pinned, item_id=item_id,
+                                      status=status, expires_at=expires_at, entity=entity, expected_revision=expected_revision)
 
-    def memories(self, query: str = "", limit: int = 500) -> list[dict]:
+    def memories(self, query: str = "", limit: int = 500, *, status="active", category=None, entity=None) -> list[dict]:
+        if status not in memory.STATES | {"all", "expired"}:
+            raise ValueError("Недопустимый статус памяти")
+        if category is not None and category not in CATEGORIES:
+            raise ValueError("Недопустимая категория памяти")
         expression = search_expression(query)
+        if query.strip() and not expression:
+            return []
+        where, values = ["m.scope_id=?"], [self.scope_id]
+        if status == "expired":
+            where.append(memory.EXPIRED)
+        elif status == "active":
+            where.append(memory.CURRENT)
+        elif status != "all":
+            where.append("m.status=?")
+            values.append(status)
+        if category is not None:
+            where.append("m.category=?")
+            values.append(category)
+        if entity is not None:
+            where.append("m.entity_key=?")
+            values.append(normalized(entity))
+        tables = "memories m"
+        order = "m.pinned DESC,m.updated DESC,m.id"
+        if expression:
+            tables = "memories_fts f JOIN memory_search_ids x ON x.seq=f.rowid JOIN memories m ON m.id=x.id AND m.id=f.id"
+            where.append("memories_fts MATCH ?")
+            values.append(expression)
+            order = "m.pinned DESC,bm25(memories_fts),m.updated DESC,m.id"
         with self.db() as db:
-            if query.strip() and not expression:
-                return []
-            if expression:
-                rows = db.execute(f"SELECT m.*,{SOURCE_TEXT} FROM memories_fts f JOIN memories m ON m.id=f.id WHERE memories_fts MATCH ? AND m.scope_id=? ORDER BY bm25(memories_fts),m.pinned DESC,m.updated DESC LIMIT ?", (expression, self.scope_id, limit)).fetchall()
-            else:
-                rows = db.execute(f"SELECT m.*,{SOURCE_TEXT} FROM memories m WHERE m.scope_id=? ORDER BY m.pinned DESC,m.updated DESC,m.id LIMIT ?", (self.scope_id, limit)).fetchall()
+            rows = db.execute(f"SELECT m.*,{SOURCE_TEXT},({memory.EXPIRED}) AS expired FROM {tables} WHERE {' AND '.join(where)} ORDER BY {order} LIMIT ?", (*values, limit))
+            return [_visible_memory(row) for row in rows]
+
+    def memory_revisions(self, item_id: str) -> list[dict]:
+        with self.db() as db:
+            return [_visible_memory(row) for row in db.execute("""SELECT r.* FROM memory_revisions r
+                JOIN memories m ON m.id=r.id WHERE m.scope_id=? AND m.id=? ORDER BY r.revision DESC""", (self.scope_id, item_id))]
+
+    def current_memories(self, selected: list[dict]) -> list[dict]:
+        """Recheck ranked results immediately before composing any prompt."""
+        wanted = {item["id"]: item["revision"] for item in selected[:16]}
+        if not wanted:
+            return []
+        with self.db() as db:
+            rows = db.execute(f"SELECT m.* FROM json_each(?) j CROSS JOIN memories m ON m.id=j.value "
+                              f"WHERE m.scope_id=? AND {memory.CURRENT}", (json.dumps(list(wanted)), self.scope_id))
+            admitted = [row for row in rows if row["revision"] == wanted[row["id"]]
+                        and not memory.contains_secret(row["content"]) and not memory.contains_secret(row["entity"] or "")]
+            valid = {row["id"]: _visible_memory(row) for row in filter_project_conflicts(db, self.scope_id, admitted)}
+        return [valid[item_id] for item_id in wanted if item_id in valid]
+
+    def link_memories(self, source_id: str, target_id: str, kind: str) -> None:
+        if kind not in memory.LINK_KINDS or source_id == target_id:
+            raise ValueError("Недопустимая связь памяти")
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            count, = db.execute("SELECT count(*) FROM memories WHERE id IN (?,?) AND scope_id=?", (source_id, target_id, self.scope_id)).fetchone()
+            if count != 2:
+                raise ValueError("Одна из записей памяти удалена или недоступна")
+            if db.execute("SELECT 1 FROM memory_links WHERE from_id=? AND to_id=? AND kind=?", (source_id, target_id, kind)).fetchone():
+                return
+            if db.execute("SELECT count(*) FROM memory_links WHERE from_id=?", (source_id,)).fetchone()[0] >= memory.MAX_LINKS_PER_RECORD:
+                raise ValueError("Достигнут предел связей этой записи памяти")
+            db.execute("INSERT OR IGNORE INTO memory_links VALUES (?,?,?)", (source_id, target_id, kind))
+
+    def _linked_memories(self, selected: list[dict]) -> list[dict]:
+        if not selected:
+            return []
+        ids = json.dumps([item["id"] for item in selected])
+        with self.db() as db:
+            rows = db.execute(f"""SELECT m.id,m.revision FROM json_each(?) j
+                CROSS JOIN memory_links link ON link.from_id=j.value
+                CROSS JOIN memories source ON source.id=j.value CROSS JOIN memories m ON m.id=link.to_id
+                WHERE source.scope_id=? AND m.scope_id=? AND {memory.CURRENT}
+                AND link.to_id NOT IN (SELECT value FROM json_each(?))
+                GROUP BY m.id ORDER BY m.pinned DESC,m.updated DESC,m.id LIMIT 4""", (ids, self.scope_id, self.scope_id, ids))
             return [dict(row) for row in rows]
 
     def memory_context(self, text: str, budget: int = 1600, ranked: list[dict] | None = None) -> list[dict]:
-        recent = self.memories(limit=12)
-        candidates = [item for item in recent if item["pinned"]][:4] + (ranked if ranked is not None else self.memories(text, 8)) + recent[:3]
+        if not text.strip():
+            return []
+        primary = ranked if ranked is not None else self.memories(text, 8)
+        candidates = self.current_memories(primary)
+        linked = self._linked_memories(candidates)
+        if linked:
+            candidates.extend(self.current_memories(linked))
         selected, seen, used = [], set(), 2
         for item in candidates:
             cost = len(json.dumps({"id": item["id"], "content": item["content"], "category": item["category"]}, ensure_ascii=False)) + (2 if selected else 0)
@@ -270,65 +451,132 @@ class Store:
         return selected
 
     def suggest_memories(self, source_message_id: str) -> list[dict]:
+        if self.peer_id:
+            return []
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            source = db.execute("SELECT content FROM messages WHERE id=? AND role='user' AND conversation_id=?", (source_message_id, self.conversation_id)).fetchone()
+            source = db.execute("""SELECT m.id,m.content,m.created,m.conversation_id,p.name AS project_name
+                FROM messages m JOIN conversations c ON c.id=m.conversation_id LEFT JOIN projects p ON p.id=c.project_id
+                WHERE m.id=? AND m.role='user' AND c.id=? AND COALESCE(c.project_id,'')=?
+                AND NOT EXISTS (SELECT 1 FROM message_peers WHERE message_id=m.id)
+                AND NOT EXISTS (SELECT 1 FROM chat_dialogue d WHERE d.conversation_id=c.id AND json_extract(d.value,'$.memory_suggestions_paused')=1)
+                AND NOT EXISTS (SELECT 1 FROM memory_suppressed_sources WHERE id=m.id)""",
+                (source_message_id, self.conversation_id, self.scope_id)).fetchone()
             if not source:
                 return []
-            for candidate in suggestions(source[0]):
-                if db.execute("SELECT COUNT(*) FROM memory_candidates WHERE status='pending' AND scope_id=?", (self.scope_id,)).fetchone()[0] >= 50:
-                    break
+            db.execute(f"DELETE FROM memory_candidates WHERE scope_id=? AND status='pending' AND NOT {memory.CANDIDATE_CURRENT}", (self.scope_id,))
+            expires_at = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
+            for candidate in suggestions(source["content"], source["project_name"]):
                 digest = fingerprint(candidate["content"])
                 if db.execute("SELECT 1 FROM memories WHERE fingerprint=? AND scope_id=?", (digest, self.scope_id)).fetchone():
                     continue
-                db.execute("INSERT OR IGNORE INTO memory_candidates (id,content,category,fingerprint,source_message_id,created,scope_id) VALUES (?,?,?,?,?,?,?)", (uuid.uuid4().hex, candidate["content"], candidate["category"], digest, source_message_id, now(), self.scope_id))
+                prior = db.execute("SELECT id,status FROM memory_candidates WHERE scope_id=? AND fingerprint=?", (self.scope_id, digest)).fetchone()
+                if prior is not None and prior["status"] != "pending":
+                    continue
+                if prior is None:
+                    if db.execute("SELECT COUNT(*) FROM memory_candidates WHERE status='pending' AND scope_id=?", (self.scope_id,)).fetchone()[0] >= 50:
+                        continue
+                    candidate_id = uuid.uuid4().hex
+                    db.execute("INSERT INTO memory_candidates (id,content,category,fingerprint,source_message_id,created,scope_id,expires_at) VALUES (?,?,?,?,?,?,?,?)",
+                               (candidate_id, candidate["content"], candidate["category"], digest, source_message_id, now(), self.scope_id, expires_at))
+                else:
+                    candidate_id = prior["id"]
+                if observe(db, self.scope_id, candidate, digest, source, source["project_name"]):
+                    entity = source["project_name"] if candidate["category"] == "project" else None
+                    entry = self._write_memory(db, candidate["content"], candidate["category"], source_message_id=source_message_id,
+                                               entity=entity, source_kind="automatic")
+                    db.execute("UPDATE memory_candidates SET status='accepted',memory_id=?,content='' WHERE id=?", (entry["id"], candidate_id))
+                    db.execute("DELETE FROM memory_evidence WHERE scope_id=? AND category=? AND fingerprint=?", (self.scope_id, candidate["category"], digest))
         return self.memory_candidates()
 
     def memory_candidates(self) -> list[dict]:
         with self.db() as db:
-            return [dict(row) for row in db.execute("SELECT c.*,m.content AS source_text FROM memory_candidates c JOIN messages m ON m.id=c.source_message_id WHERE c.status='pending' AND c.scope_id=? ORDER BY c.created DESC,c.id LIMIT 50", (self.scope_id,))]
+            return [dict(row) for row in db.execute(f"SELECT c.*,m.content AS source_text FROM memory_candidates c JOIN messages m ON m.id=c.source_message_id WHERE c.status='pending' AND c.scope_id=? AND {memory.CANDIDATE_CURRENT} ORDER BY c.created DESC,c.id LIMIT 50", (self.scope_id,))]
 
     def accept_memory(self, candidate_id: str, content: str, category: str | None, pinned: bool | None = None, replace_id: str | None = None) -> dict:
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            candidate = db.execute("SELECT * FROM memory_candidates WHERE id=? AND scope_id=?", (candidate_id, self.scope_id)).fetchone()
+            candidate = db.execute(f"SELECT *,{memory.CANDIDATE_CURRENT} AS current FROM memory_candidates WHERE id=? AND scope_id=?", (candidate_id, self.scope_id)).fetchone()
             if not candidate or candidate["status"] == "dismissed":
                 raise ValueError("Предложение уже отклонено или удалено")
             if candidate["status"] == "accepted":
                 existing = db.execute("SELECT * FROM memories WHERE id=? AND scope_id=?", (candidate["memory_id"], self.scope_id)).fetchone()
                 if not existing:
                     raise ValueError("Принятая запись уже удалена")
-                return dict(existing)
+                return _visible_memory(existing)
+            if not candidate["current"]:
+                raise ValueError("Предложение устарело")
             if pinned is None and replace_id:
                 previous = db.execute("SELECT pinned FROM memories WHERE id=? AND scope_id=?", (replace_id, self.scope_id)).fetchone()
                 pinned = bool(previous[0]) if previous else False
-            item = self._write_memory(db, content, category or candidate["category"], bool(pinned), candidate["source_message_id"], replace_id)
-            if replace_id:
-                db.execute("UPDATE memories SET source_message_id=? WHERE id=?", (candidate["source_message_id"], item["id"]))
-                item["source_message_id"] = candidate["source_message_id"]
+            assigned_category = category or candidate["category"]
+            entity = UNSET
+            if assigned_category == "project" and self.scope_id:
+                name = db.execute("SELECT name FROM projects WHERE id=?", (self.scope_id,)).fetchone()
+                if name and memory.project_fact(content, name[0]):
+                    entity = name[0]
+            item = self._write_memory(db, content, assigned_category, bool(pinned), candidate["source_message_id"], replace_id,
+                                      source_kind="candidate", entity=entity)
             db.execute("UPDATE memory_candidates SET status='accepted',memory_id=?,content='' WHERE id=?", (item["id"], candidate_id))
             return item
 
     def dismiss_memory(self, candidate_id: str):
         with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("""DELETE FROM memory_evidence WHERE scope_id=? AND fingerprint IN
+                (SELECT fingerprint FROM memory_candidates WHERE scope_id=? AND id=? AND status='pending')""",
+                       (self.scope_id, self.scope_id, candidate_id))
             db.execute("UPDATE memory_candidates SET status='dismissed',content='' WHERE id=? AND status='pending' AND scope_id=?", (candidate_id, self.scope_id))
+
+    def pause_memory_suggestions(self):
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if self.peer_id or not db.execute("SELECT 1 FROM conversations WHERE id=? AND COALESCE(project_id,'')=?", (self.conversation_id, self.scope_id)).fetchone():
+                raise ValueError("Разговор изменился. Откройте его заново")
+            row = db.execute("SELECT value FROM chat_dialogue WHERE conversation_id=?", (self.conversation_id,)).fetchone()
+            dialogue = json.loads(row[0]) if row else {}
+            dialogue["memory_suggestions_paused"] = True
+            db.execute("INSERT OR REPLACE INTO chat_dialogue VALUES (?,?)", (self.conversation_id, json.dumps(dialogue, ensure_ascii=False)))
+            db.execute("DELETE FROM memory_evidence WHERE conversation_id=?", (self.conversation_id,))
+
+    def purge_memory_vectors(self):
+        try:
+            with self.db() as db:
+                if db.execute("SELECT 1 FROM memory_vector_purges LIMIT 1").fetchone():
+                    db.execute("BEGIN IMMEDIATE")
+                    memory.purge_vectors(db, self.root / "semantic.db")
+        except sqlite3.Error:
+            # A locked cache is never a source of facts. Retry on the next search.
+            pass
+
+    def remove_memory(self, item_id: str, *, expected_revision: int | None = None):
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if expected_revision is not None:
+                entry = db.execute("SELECT revision FROM memories WHERE id=? AND scope_id=?", (item_id, self.scope_id)).fetchone()
+                if not entry or entry[0] != expected_revision:
+                    raise ValueError("Запись памяти изменилась или уже удалена. Откройте её заново")
+            memory.forget(db, self.scope_id, now(), item_id)
+        self.purge_memory_vectors()
 
     def remove(self, table: str, item_id: str, *, expected: dict | None = None):
         if table not in {"memories", "aliases", "documents", "tasks", "notes"}:
             raise ValueError("Unknown table")
+        if table == "memories":
+            if expected is not None:
+                raise ValueError("Проверка состояния доступна только для задач")
+            self.remove_memory(item_id)
+            return
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             if expected is not None:
                 if table != "tasks":
                     raise ValueError("Проверка состояния доступна только для задач")
                 self._check_task_snapshot(db, item_id, expected)
-            where, value = ("conversation_id", self.conversation_id) if table == "documents" else ("scope_id", self.scope_id) if table in {"memories", "tasks", "notes"} else (None, None)
+            where, value = ("conversation_id", self.conversation_id) if table == "documents" else ("scope_id", self.scope_id) if table in {"tasks", "notes"} else (None, None)
             deleted = db.execute(f"DELETE FROM {table} WHERE id=?" + (f" AND {where}=?" if where else ""), (item_id, value) if where else (item_id,)).rowcount
             if not deleted:
                 return
-            if table == "memories":
-                db.execute("DELETE FROM memories_fts WHERE id=?", (item_id,))
-                db.execute("DELETE FROM message_memories WHERE memory_id=?", (item_id,))
             if table == "tasks":
                 db.execute("DELETE FROM notifications WHERE task_id=? AND delivered=0", (item_id,))
 
@@ -430,7 +678,11 @@ class Store:
 
     def dialogue(self) -> dict:
         with self.db() as db:
-            row = db.execute("SELECT value FROM chat_dialogue WHERE conversation_id=?", (self.conversation_id,)).fetchone()
+            if self.peer_id:
+                row = db.execute("SELECT value FROM peer_dialogue WHERE conversation_id=? AND peer_id=?",
+                                 (self.conversation_id, self.peer_id)).fetchone()
+            else:
+                row = db.execute("SELECT value FROM chat_dialogue WHERE conversation_id=?", (self.conversation_id,)).fetchone()
         return json.loads(row[0]) if row else {}
 
     def save_dialogue(self, value: dict):
@@ -438,7 +690,11 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             if not db.execute("SELECT 1 FROM conversations WHERE id=? AND COALESCE(project_id,'')=?", (self.conversation_id, self.scope_id)).fetchone():
                 raise ValueError("Чат уже удалён или перемещён")
-            db.execute("INSERT OR REPLACE INTO chat_dialogue VALUES (?,?)", (self.conversation_id, json.dumps(value, ensure_ascii=False)))
+            encoded = json.dumps(value, ensure_ascii=False)
+            if self.peer_id:
+                db.execute("INSERT OR REPLACE INTO peer_dialogue VALUES (?,?,?)", (self.conversation_id, self.peer_id, encoded))
+            else:
+                db.execute("INSERT OR REPLACE INTO chat_dialogue VALUES (?,?)", (self.conversation_id, encoded))
 
     def queue_due_notifications(self) -> list[dict]:
         pending = []
