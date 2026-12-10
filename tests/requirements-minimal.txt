@@ -1,0 +1,3 @@
+# Shared test dependencies for jobs that don't install the desktop runtime.
+pytest>=8,<10
+psutil>=6,<8

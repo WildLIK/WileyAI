@@ -1112,6 +1112,7 @@ dependencies = [
 dev = [
     { name = "numpy" },
     { name = "pytest" },
+    { name = "scipy" },
 ]
 endpoint = [
     { name = "numpy" },
@@ -1158,6 +1159,7 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8,<10" },
     { name = "python-docx", specifier = ">=1.1,<2" },
     { name = "python-multipart", specifier = ">=0.0.20" },
+    { name = "scipy", marker = "extra == 'dev'", specifier = ">=1.15,<2" },
     { name = "scipy", marker = "extra == 'tts'", specifier = ">=1.15,<2" },
     { name = "telethon", specifier = ">=1.45,<2" },
     { name = "torch", marker = "extra == 'tts'", specifier = ">=2.6,<3", index = "https://download.pytorch.org/whl/cpu", conflict = { package = "wileyai-core", extra = "tts" } },

@@ -138,7 +138,7 @@ test("web search: explicit opt-in, real provider HTTP, citations, one-shot butto
     await page.getByLabel("Разрешить веб-поиск по моей команде").check();
     await page.getByRole("button", { name: "Сохранить", exact: true }).click();
     await expect(page.getByRole("status")).toHaveText("Настройки сохранены");
-    await expect(page.locator(".connection")).toHaveText("search-test-model");
+    await expect(page.locator(".connection")).toHaveText("Выбрана · search-test-model");
     const opened = app.waitForEvent("window");
     await page.evaluate(() => window.wiley.showWindow("settings"));
     const second = await opened;

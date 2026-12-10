@@ -7,7 +7,8 @@ import { rms, wav } from "./speech";
 export function AudioDevices({
   settings,
   onChange,
-  disabled,
+  disabled: blocked,
+  conversationActive = false,
   direction = "both",
   onTest,
   onSpeechSample,
@@ -18,6 +19,7 @@ export function AudioDevices({
   settings: Settings;
   onChange: (settings: Settings) => void;
   disabled: boolean;
+  conversationActive?: boolean;
   direction?: "input" | "output" | "both";
   onTest?: (direction: "input" | "output", state: string) => void;
   onSpeechSample?: (audio: Blob) => Promise<void>;
@@ -28,6 +30,8 @@ export function AudioDevices({
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [error, setError] = useState("");
   const [checking, setChecking] = useState(false);
+  // The microphone check holds the same lease as a conversation.
+  const disabled = blocked || (conversationActive && !checking);
   const [recording, setRecording] = useState(false);
   const [secondsLeft, setSecondsLeft] = useState(0);
   const countdown = useRef<ReturnType<typeof setInterval> | undefined>(

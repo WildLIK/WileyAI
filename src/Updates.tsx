@@ -73,13 +73,20 @@ export function UpdatesPanel() {
   const [token, setToken] = useState("");
   const [working, setWorking] = useState(false);
   const [downloading, setDownloading] = useState(false);
+  const [installing, setInstalling] = useState(false);
+  const [manualVersion, setManualVersion] = useState("");
+  const [redownloadVersion, setRedownloadVersion] = useState("");
   const [error, setError] = useState("");
+  const downloaded = state?.downloaded && redownloadVersion !== state.available?.version;
   const action = async (route: string, method: string, body?: unknown) => {
     setWorking(true);
     setDownloading(route.endsWith("/download"));
+    if (route.endsWith("/download") || route.endsWith("/check")) setManualVersion("");
     setError("");
     try {
-      setState(await request<State>(route, method, body));
+      const updated = await request<State>(route, method, body);
+      setState(updated);
+      if (route.endsWith("/download") && updated.downloaded) setRedownloadVersion("");
       setToken("");
     } catch (error) {
       if (state) setState(state);
@@ -87,6 +94,23 @@ export function UpdatesPanel() {
     } finally {
       setWorking(false);
       setDownloading(false);
+    }
+  };
+  const install = async (version: string) => {
+    setInstalling(true);
+    setManualVersion("");
+    setError("");
+    try {
+      const result = await window.wiley.installUpdate();
+      if (result.error) setError(result.error);
+      if (result.manual) setManualVersion(version);
+      if (result.redownload) setRedownloadVersion(version);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure));
+      const refreshed = await request<State>("/updates").catch(() => null);
+      if (refreshed) setState(refreshed, false);
+    } finally {
+      setInstalling(false);
     }
   };
   useEffect(() => {
@@ -120,7 +144,7 @@ export function UpdatesPanel() {
       <div className="actions">
         <button
           className="outline"
-          disabled={working || state?.checking}
+          disabled={working || installing || state?.checking}
           onClick={() => action("/updates/check", "POST")}
         >
           {state?.checking || (working && !downloading) ? "Проверка…" : "Проверить обновления"}
@@ -139,10 +163,14 @@ export function UpdatesPanel() {
           {state.available.date ? ` · ${state.available.date}` : ""}</p>
         {state.available.notes && <details><summary>История изменений</summary>
           <pre style={{ whiteSpace: "pre-wrap" }}>{state.available.notes}</pre></details>}
-        {state.signed && <button disabled={working || state.checking} onClick={() => {
-          if (!state.downloaded) void action("/updates/download", "POST");
-          else void window.wiley.installUpdate().catch((failure) => setError(failure.message));
-        }}>{state.downloaded ? "Установить обновление" : "Скачать обновление"}</button>}
+        {state.signed && <button disabled={working || installing || state.checking} onClick={() => {
+          if (!downloaded) void action("/updates/download", "POST");
+          else if (state.available) void install(state.available.version);
+        }}>{installing ? "Запуск установщика…" : downloaded ? "Установить обновление" : "Скачать обновление"}</button>}
+        {downloaded && manualVersion === state.available.version &&
+          <button className="outline" onClick={() => void window.wiley.openStorage("updates-cache").catch((failure) => setError(failure.message))}>
+            Открыть папку установщика
+          </button>}
         {downloading && <progress aria-label="Скачивание обновления" max={100} value={state.progress ?? 0} />}
       </div>}
       {state?.checked_at && (

@@ -24,7 +24,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - run: pip install -r deploy/gateway/requirements.txt pytest
+      - run: python -m pip install -r deploy/gateway/requirements.txt -r tests/requirements-minimal.txt
       - run: python -m pytest tests/test_gateway.py tests/test_gateway_wire.py -q
   android:
     runs-on: ubuntu-latest
@@ -72,7 +72,7 @@ jobs:
           python-version: '3.12'
       - name: Android tool plans and OIDC validation
         run: |
-          python -m pip install pytest PyJWT cryptography
+          python -m pip install -r tests/requirements-minimal.txt PyJWT cryptography
           python -m pytest tests/test_android_tools.py tests/test_android_identity.py tests/test_android_responses.py -q
       - uses: actions/upload-artifact@v4
         if: always()

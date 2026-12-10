@@ -8,6 +8,7 @@ import { createServer } from "node:http";
 import { mkdtemp, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { localModelEnvironment } from "./model-local";
 
 async function api(page: Page, route: string, method = "GET", body?: unknown) {
   return page.evaluate(
@@ -40,8 +41,12 @@ test("local plans: mixed review, restart, clarification, saved results and off s
   let timezone = "UTC";
   const model = createServer(async (request, response) => {
     response.setHeader("Content-Type", "application/json");
-    if (request.method === "GET") {
-      response.end(JSON.stringify({ data: [{ id: "plan-fixture" }] }));
+    if (request.method === "GET" && request.url === "/api/tags") {
+      response.end(JSON.stringify({ models: [{ name: "plan-fixture", size: 1 }] }));
+      return;
+    }
+    if (request.method !== "POST" || request.url !== "/api/chat") {
+      response.writeHead(404).end();
       return;
     }
     const chunks = [];
@@ -49,7 +54,7 @@ test("local plans: mixed review, restart, clarification, saved results and off s
     const body = JSON.parse(Buffer.concat(chunks).toString());
     const text = body.messages.at(-1).content as string;
     requests++;
-    expect(body.response_format).toBeTruthy();
+    expect(body.format).toBeTruthy();
     const tomorrow = new Date(Date.now() + 86400000).toLocaleDateString(
       "sv-SE",
       { timeZone: timezone },
@@ -88,29 +93,28 @@ test("local plans: mixed review, restart, clarification, saved results and off s
             },
           ],
         };
-    response.setHeader("Content-Type", "text/event-stream");
-    response.end(
-      "data: " +
-        JSON.stringify({
-          choices: [
-            {
-              delta: { content: JSON.stringify(content) },
-              finish_reason: "stop",
-            },
-          ],
-        }) +
-        "\n\ndata: [DONE]\n\n",
-    );
+    response.setHeader("Content-Type", "application/x-ndjson");
+    response.end(JSON.stringify({
+      message: { content: JSON.stringify(content) },
+      done: true,
+    }) + "\n");
   });
   await new Promise<void>((resolve) => model.listen(0, "127.0.0.1", resolve));
   const address = model.address();
   if (!address || typeof address === "string")
     throw new Error("Missing model port");
   const data = await mkdtemp(join(tmpdir(), "wiley-mixed-plans-"));
+  const modelUrl = `http://127.0.0.1:${address.port}`;
+  const modelEnv = await localModelEnvironment(data, modelUrl);
   const launch = () =>
     electron.launch({
       args: ["--mute-audio", "."],
-      env: { ...process.env, WILEYAI_TEST: "1", WILEYAI_DATA_DIR: data },
+      env: {
+        ...process.env,
+        WILEYAI_TEST: "1",
+        WILEYAI_DATA_DIR: data,
+        ...modelEnv,
+      },
     });
   let app = await launch();
   try {
@@ -123,8 +127,8 @@ test("local plans: mixed review, restart, clarification, saved results and off s
     ).toBeVisible();
     await api(page, "/settings", "PUT", {
       ...(await api(page, "/settings")),
-      provider: "compatible",
-      base_url: `http://127.0.0.1:${address.port}/v1`,
+      provider: "ollama",
+      base_url: modelUrl,
       model: "plan-fixture",
       plan_understanding: true,
     });
