@@ -190,22 +190,37 @@ test("fairy poses: real chat cues, shared hover poses and global pointer includi
     const gaze: number[] = [];
     const heads: number[] = [];
     const eyes: number[] = [];
-    for (const [side, offset] of [
-      ["left", -4000],
-      ["right", 4000],
-      ["near-right", 600],
-      ["far-right", 1000],
+    const canvasBounds = (await stage.locator("canvas").boundingBox())!;
+    for (const [side, distance] of [
+      ["left", -2],
+      ["right", 2],
+      ["near-right", 0.58],
+      ["far-right", 0.82],
     ] as const) {
-      await app.evaluate(({ screen, BrowserWindow }, offset) => {
-        const window = BrowserWindow.getAllWindows().find((row) =>
-          row.webContents.getURL().includes("view=avatar"),
-        )!;
-        const bounds = window.getContentBounds();
-        screen.getCursorScreenPoint = () => ({
-          x: bounds.x + offset,
-          y: bounds.y + 300,
-        });
-      }, offset);
+      await app.evaluate(
+        ({ screen, BrowserWindow }, { canvasBounds, distance }) => {
+          const window = BrowserWindow.getAllWindows().find((row) =>
+            row.webContents.getURL().includes("view=avatar"),
+          )!;
+          const bounds = window.getContentBounds();
+          const area = screen.getDisplayMatching(bounds).workArea;
+          // Keep the right-side probes outside the canvas and below saturation.
+          const span = Math.max(canvasBounds.width * 0.65, area.width * 0.6);
+          const centerX = bounds.x + canvasBounds.x + canvasBounds.width / 2;
+          const centerY = bounds.y + canvasBounds.y + canvasBounds.height / 2;
+          screen.getCursorScreenPoint = () => ({
+            x: centerX + distance * span,
+            y: centerY,
+          });
+        },
+        { canvasBounds, distance },
+      );
+      const expected = Math.max(-1, Math.min(1, distance));
+      await expect
+        .poll(async () =>
+          Math.abs(Number(await stage.getAttribute("data-gaze-x")) - expected),
+        )
+        .toBeLessThan(0.12);
       await avatar.waitForTimeout(1100);
       gaze.push(Number(await stage.getAttribute("data-gaze-x")));
       heads.push(Number(await stage.getAttribute("data-head-yaw")));

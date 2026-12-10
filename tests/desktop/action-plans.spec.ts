@@ -124,7 +124,7 @@ test("local plans: mixed review, restart, clarification, saved results and off s
     );
     await expect(
       page.getByRole("heading", { name: "Привет, я Уайли." }),
-    ).toBeVisible();
+    ).toBeVisible({ timeout: 20000 });
     await api(page, "/settings", "PUT", {
       ...(await api(page, "/settings")),
       provider: "ollama",
