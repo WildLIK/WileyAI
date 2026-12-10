@@ -5,8 +5,14 @@ const path = require("node:path");
 const os = require("node:os");
 const { StorageLocation } = require("../../desktop/storage-location.cjs");
 
+async function temporaryStorage() {
+  // Windows runners can hand out an 8.3 alias for TEMP. The storage API
+  // expects canonical destinations and must keep rejecting redirected paths.
+  return fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "wiley-store-"));
+}
+
 test("clean defaults beside installation, legacy data stays available, a verified copy survives restart", async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wiley-store-"));
+  const root = await temporaryStorage();
   const profile = path.join(root, "profile");
   const install = path.join(root, "program");
   const first = new StorageLocation({ profile, install });
@@ -29,7 +35,7 @@ test("clean defaults beside installation, legacy data stays available, a verifie
 });
 
 test("a category override copies with digests, removes the source, and survives restarts", async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wiley-store-"));
+  const root = await temporaryStorage();
   const storage = new StorageLocation({ profile: path.join(root, "profile"), install: path.join(root, "program") });
   const model = path.join(storage.categoryRoot("models"), "ollama", "blob.bin");
   await fs.mkdir(path.dirname(model), { recursive: true });
@@ -53,7 +59,7 @@ test("a category override copies with digests, removes the source, and survives 
 });
 
 test("an interrupted category copy resumes instead of restarting", async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wiley-store-"));
+  const root = await temporaryStorage();
   const storage = new StorageLocation({ profile: path.join(root, "profile"), install: path.join(root, "program") });
   await fs.mkdir(path.join(storage.root, "models", "cache"), { recursive: true });
   await fs.writeFile(path.join(storage.root, "models", "cache", "a.bin"), "aaaa");
@@ -70,7 +76,7 @@ test("an interrupted category copy resumes instead of restarting", async () => {
 });
 
 test("category overrides cannot nest the storage, the install dir, or each other", async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wiley-store-"));
+  const root = await temporaryStorage();
   const storage = new StorageLocation({ profile: path.join(root, "profile"), install: path.join(root, "program") });
   await fs.mkdir(path.join(storage.root, "models"), { recursive: true });
   await assert.rejects(storage.setCategory("models", path.join(root, "program", "inside")), /с программой/);
