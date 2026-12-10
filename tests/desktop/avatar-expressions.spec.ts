@@ -237,9 +237,32 @@ test("VRM expressions: manual controls visibly deform every face, repeat gesture
       .getByRole("button", { name: "Нейтрально", exact: true })
       .click();
     await expect(other).toHaveAttribute("data-testing", "true");
-    await toolAgain.close();
-    await expect(other).toHaveAttribute("data-testing", "false");
-    await expect(stage).toHaveAttribute("data-testing", "false");
+    await app.evaluate(({ BrowserWindow }) => {
+      const windows = BrowserWindow.getAllWindows();
+      const tools = windows.find((window) => window.webContents.getURL().endsWith("view=avatar-test"));
+      const avatar = windows.find((window) => window.webContents.getURL().endsWith("view=avatar"));
+      if (!tools || !avatar) throw new Error("Missing avatar windows");
+      const result = globalThis as typeof globalThis & { avatarPreviewReleased: boolean };
+      result.avatarPreviewReleased = false;
+      const send = avatar.webContents.send;
+      avatar.webContents.send = function (channel, ...args) {
+        if (channel === "avatar-demo" && args[0]?.demo === null) {
+          result.avatarPreviewReleased = true;
+          avatar.webContents.send = send;
+        }
+        return send.call(this, channel, ...args);
+      };
+      tools.close();
+    });
+    await expect.poll(() => toolAgain.isClosed()).toBe(true);
+    // Check release in the main process before waiting for software rendering.
+    await expect
+      .poll(() => app.evaluate(() =>
+        (globalThis as typeof globalThis & { avatarPreviewReleased: boolean }).avatarPreviewReleased,
+      ))
+      .toBe(true);
+    await expect(other).toHaveAttribute("data-testing", "false", { timeout: 30000 });
+    await expect(stage).toHaveAttribute("data-testing", "false", { timeout: 30000 });
     await stage
       .getByRole("button", { name: "Сбросить вид аватара", exact: true })
       .click();

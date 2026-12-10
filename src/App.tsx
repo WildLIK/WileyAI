@@ -948,7 +948,21 @@ export function App() {
     void endConversation().catch(fail);
   }, [endConversation, stopAudio]);
   useEffect(() => {
-    void refresh().catch(fail);
+    let active = true;
+    let startupRetry: ReturnType<typeof setTimeout> | undefined;
+    void refresh().catch((error) => {
+      if (!active) return;
+      if (!(error instanceof TypeError)) {
+        fail(error);
+        return;
+      }
+      // The initial refresh only reads local state. Retry a transport failure once.
+      startupRetry = setTimeout(() => {
+        void refresh().catch((failure) => {
+          if (active) fail(failure);
+        });
+      }, 250);
+    });
     channel.current = new BroadcastChannel("wiley-ui");
     channel.current.onmessage = (event) => {
       if (event.data.type === "settings") {
@@ -1051,6 +1065,8 @@ export function App() {
       window.dispatchEvent(new Event("wiley-data-updated"));
     });
     return () => {
+      active = false;
+      clearTimeout(startupRetry);
       offStop();
       offConversation();
       offReminder();

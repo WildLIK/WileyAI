@@ -106,12 +106,31 @@ test("Home Assistant: real REST fixture, review, verification, navigation and lo
     await expect(
       page.getByRole("heading", { name: "Привет, я Уайли." }),
     ).toBeVisible();
+    let releaseStatus!: () => void;
+    const statusGate = new Promise<void>((resolve) => { releaseStatus = resolve; });
+    await page.route(/\/home-assistant\/status(?:\?|$)/, async (route) => {
+      if (route.request().method() === "GET") await statusGate;
+      await route.continue();
+    });
     await page
       .getByRole("button", { name: "⌁ Интеграции", exact: true })
       .click();
-    await page
-      .getByLabel("Адрес Home Assistant", { exact: true })
-      .fill(`http://127.0.0.1:${address.port}`);
+    const uri = `http://127.0.0.1:${address.port}`;
+    const addressField = page.getByLabel("Адрес Home Assistant", { exact: true });
+    const loadedStatus = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === "/home-assistant/status" &&
+      response.request().method() === "GET",
+    );
+    try {
+      await addressField.fill(uri);
+    } finally {
+      releaseStatus();
+    }
+    expect((await loadedStatus).ok()).toBe(true);
+    await page.evaluate(() => new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+    ));
+    await expect(addressField).toHaveValue(uri);
     await page
       .getByLabel("Токен Home Assistant", { exact: true })
       .fill("desktop-home-fixture");

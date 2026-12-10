@@ -87,9 +87,11 @@ export function HomeAssistantPanel({
     if (preview) review.current?.scrollIntoView({ block: "nearest" });
   }, [preview]);
   const reads = useRef(new AbortController());
-  const apply = (value: Status) => {
+  const urlEdited = useRef(false);
+  const apply = (value: Status, preserveUrl = false) => {
     setStatus(value);
-    setUrl(value.url);
+    if (!preserveUrl || !urlEdited.current) setUrl(value.url);
+    if (!preserveUrl) urlEdited.current = false;
     setSelected(value.binding.entities);
     setEnabled(value.binding.enabled);
     setPreview(null);
@@ -107,7 +109,7 @@ export function HomeAssistantPanel({
     )
       .then(async (value) => {
         if (controller.signal.aborted) return;
-        apply(value);
+        apply(value, true);
         if (value.configured) {
           const [rows, actions] = await Promise.all([
             request<{ entities: Entity[]; checked_at: string }>(
@@ -235,7 +237,10 @@ export function HomeAssistantPanel({
               Адрес Home Assistant
               <input
                 value={url}
-                onChange={(event) => setUrl(event.target.value)}
+                onChange={(event) => {
+                  urlEdited.current = true;
+                  setUrl(event.target.value);
+                }}
                 placeholder="http://homeassistant.local:8123"
                 maxLength={1000}
                 required
