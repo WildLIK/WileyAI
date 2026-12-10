@@ -402,7 +402,7 @@ declare global {
       openSoundSettings(): Promise<void>;
       openMicrophoneSettings(): Promise<void>;
       openUpdate(): Promise<void>;
-      installUpdate(): Promise<void>;
+      installUpdate(): Promise<{ error?: string; manual?: boolean; redownload?: boolean }>;
       saveFeedback(description: string): Promise<boolean>;
       googleCalendarLogin(): Promise<void>;
       chatgptLogin(newAccount?: boolean): Promise<void>;

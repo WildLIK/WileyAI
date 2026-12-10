@@ -27,6 +27,7 @@ const { liveContents, sendToWindow } = require("./window-messages.cjs");
 const { installBackups } = require("./backups.cjs");
 const { StorageLocation } = require("./storage-location.cjs");
 const { createNotificationDelivery } = require("./notifications.cjs");
+const { createInstallerHandoff, launchWindowsInstaller } = require("./windows-update.cjs");
 const { APP_ID } = require("./identity.cjs");
 const { CoreConnection, portFromOutput } = require("./core-connection.cjs");
 const { startupPreferences } = require("./startup.cjs");
@@ -105,7 +106,6 @@ let avatarDesktop;
 let avatarLayout;
 let avatarControls;
 let core;
-let pendingInstaller;
 let faultWrites = Promise.resolve();
 
 function recordProcessFault(component, reason, code) {
@@ -954,43 +954,39 @@ app.whenReady().then(async () => {
     // Only a fixed repository page can be opened, never a renderer-supplied URL.
     await shell.openExternal("https://github.com/WildLIK/WileyAI/releases");
   });
-  ipcMain.handle("install-update", async (event) => {
-    trusted(event);
-    if (
-      !app.isPackaged ||
-      process.platform !== "win32" ||
-      quitting ||
-      pendingInstaller
-    )
-      throw new Error("Установка доступна из установленной WileyAI.");
-    const active = await coreConnection.wait();
-    const response = await fetch(active.url + "/updates/verify-installer", {
-      method: "POST",
-      headers: { Authorization: "Bearer " + active.token },
-      redirect: "error",
-      signal: AbortSignal.timeout(120000),
-    });
-    if (!response.ok)
-      throw new Error("Повторно скачайте проверенное обновление.");
-    const { sha256 } = await response.json();
-    if (!/^[0-9a-f]{64}$/.test(sha256))
-      throw new Error("Некорректная контрольная сумма.");
-    const result = await dialog.showMessageBox(
-      BrowserWindow.fromWebContents(event.sender),
-      {
+  const installUpdate = createInstallerHandoff({
+    available: () => app.isPackaged && process.platform === "win32" && !quitting && !moveStorage,
+    verify: async () => {
+      const active = await coreConnection.wait();
+      const response = await fetch(active.url + "/updates/verify-installer", {
+        method: "POST",
+        headers: { Authorization: "Bearer " + active.token },
+        redirect: "error",
+        signal: AbortSignal.timeout(120000),
+      });
+      if (!response.ok)
+        throw new Error("Нет проверенного установщика. Повторите загрузку.");
+      const { sha256 } = await response.json();
+      return sha256;
+    },
+    confirm: async (owner) => {
+      const result = await dialog.showMessageBox(owner, {
         type: "question",
         buttons: ["Отмена", "Закрыть и обновить"],
         cancelId: 0,
         defaultId: 0,
-        message: "Закрыть WileyAI и запустить проверенный установщик?",
+        message: "Запустить проверенный установщик обновления?",
         detail:
-          "Повторный запуск можно выбрать на последней странице установщика.",
-      },
-    );
-    if (result.response === 1 && !quitting && !pendingInstaller) {
-      pendingInstaller = sha256;
-      app.quit();
-    }
+          "WileyAI закроется после запуска. Повторный запуск можно выбрать на последней странице установщика.",
+      });
+      return result.response === 1;
+    },
+    launch: (digest) => launchWindowsInstaller(dataRoot, digest),
+    quit: () => app.quit(),
+  });
+  ipcMain.handle("install-update", (event) => {
+    trusted(event);
+    return installUpdate(BrowserWindow.fromWebContents(event.sender));
   });
   ipcMain.handle("save-feedback", async (event, description) => {
     trusted(event);
@@ -1511,52 +1507,6 @@ app.on("before-quit", (event) => {
     } else {
       core?.kill();
       ollamaProcess?.kill();
-    }
-    if (pendingInstaller) {
-      // Wait for the old application and its backend before invoking NSIS. Rehash after
-      // the confirmation dialog so a changed or interrupted download is never launched.
-      const builtinPowerShell = path.join(
-        process.env.SystemRoot,
-        "System32",
-        "WindowsPowerShell",
-        "v1.0",
-        "powershell.exe",
-      );
-      // PowerShell 7 can put its incompatible built-in modules first in the environment.
-      const launchEnv = Object.fromEntries(
-        Object.entries(process.env).filter(
-          ([key]) => key.toLowerCase() !== "psmodulepath",
-        ),
-      );
-      const launcher = spawn(
-        builtinPowerShell,
-        [
-          "-NoLogo",
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          "$ErrorActionPreference='Stop'; try { foreach ($processId in @($env:WILEY_UPDATE_PARENT,$env:WILEY_UPDATE_CORE)) { if ($processId) { $existing=Get-Process -Id $processId -ErrorAction SilentlyContinue; if ($existing -and !$existing.WaitForExit(30000)) { throw 'Busy' } } }; if ((Get-FileHash -LiteralPath $env:WILEY_UPDATE_FILE -Algorithm SHA256).Hash -ne $env:WILEY_UPDATE_HASH) { throw 'Hash' }; Start-Process -FilePath $env:WILEY_UPDATE_FILE } catch { Add-Type -AssemblyName PresentationFramework; [void][System.Windows.MessageBox]::Show('Не удалось запустить обновление. Откройте WileyAI и повторите проверку.', 'WileyAI') }",
-        ],
-        {
-          env: {
-            ...launchEnv,
-            WILEY_UPDATE_PARENT: String(process.pid),
-            WILEY_UPDATE_CORE:
-              core?.pid && core.exitCode === null ? String(core.pid) : "",
-            WILEY_UPDATE_FILE: path.join(
-              dataRoot,
-              "updates-cache",
-              "WileyAI-Update.exe",
-            ),
-            WILEY_UPDATE_HASH: pendingInstaller,
-          },
-          detached: true,
-          windowsHide: true,
-          stdio: "ignore",
-        },
-      );
-      launcher.on("error", () => {});
-      launcher.unref();
     }
     if (moveStorage) {
       try {
