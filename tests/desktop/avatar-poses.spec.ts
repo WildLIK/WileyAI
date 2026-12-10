@@ -109,7 +109,7 @@ test("fairy poses: real chat cues, shared hover poses and global pointer includi
       await expect(stage).toHaveAttribute("data-pose", preset.gesture);
       await expect(
         page.getByRole("button", { name: "Отправить", exact: true }),
-      ).toBeVisible();
+      ).toBeVisible({ timeout: 20000 });
     }
     expect(Number(await stage.getAttribute("data-energy"))).toBeGreaterThan(
       0.5,

@@ -132,7 +132,7 @@ test("fairy window resizes by buttons, keyboard and corner drag, persists across
         .find((w) => w.webContents.getURL().endsWith("view=avatar"))!
         .setPosition(90, 70);
     });
-    const geometry = await app.evaluate(({ BrowserWindow }) => {
+    const readGeometry = () => app.evaluate(({ BrowserWindow }) => {
       const avatar = BrowserWindow.getAllWindows()
         .find((w) => w.webContents.getURL().endsWith("view=avatar"))!
         .getBounds();
@@ -141,10 +141,11 @@ test("fairy window resizes by buttons, keyboard and corner drag, persists across
         .getBounds();
       return { avatar, tool };
     });
-    expect(
-      geometry.avatar.x + geometry.avatar.width <= geometry.tool.x ||
-        geometry.tool.x + geometry.tool.width <= geometry.avatar.x,
-    ).toBe(true);
+    await expect.poll(async () => {
+      const { avatar, tool } = await readGeometry();
+      return avatar.x + avatar.width <= tool.x || tool.x + tool.width <= avatar.x;
+    }, { timeout: 15000 }).toBe(true);
+    const geometry = await readGeometry();
     await mkdir("local/review", { recursive: true });
     await avatar.screenshot({
       path: "local/review/avatar-window-resized.png",

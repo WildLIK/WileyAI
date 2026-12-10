@@ -236,7 +236,12 @@ test("settings: focused categories, preserved drafts, keyboard navigation and co
     await environment.selectOption("music");
     await page.getByLabel("Обработка новых фраз во время выполнения", { exact: true }).selectOption("queue");
     await continuous.uncheck();
+    const saved = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === "/settings" &&
+      response.request().method() === "PUT",
+    );
     await page.getByRole("button", { name: "Сохранить", exact: true }).click();
+    expect((await saved).ok()).toBe(true);
     await page.reload();
     await page
       .getByRole("button", { name: "⚙ Настройки", exact: true })
