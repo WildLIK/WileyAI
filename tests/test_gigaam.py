@@ -130,6 +130,11 @@ def test_native_loader_uses_local_cpu_models_and_does_not_require_whisper(tmp_pa
         ("gigaam-v3-e2e-rnnt", gigaam.folder(tmp_path)), ("silero", gigaam.folder(tmp_path) / "vad")]
     assert all(kwargs["providers"] == ["CPUExecutionProvider"] for _, _, kwargs in calls)
     assert all(1 <= kwargs["sess_options"].intra_op_num_threads <= 8 for _, _, kwargs in calls)
+    encoder, detector = [kwargs["sess_options"] for _, _, kwargs in calls]
+    assert detector is not encoder
+    assert detector.intra_op_num_threads == detector.inter_op_num_threads == 1
+    import psutil
+    assert encoder.intra_op_num_threads == min(8, psutil.cpu_count(logical=False) or 4)
 
 
 @pytest.mark.parametrize("available,installed,match", [(False, False, "компонент"), (True, False, "скачайте")])

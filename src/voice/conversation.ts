@@ -82,6 +82,7 @@ type Options = {
   requireActivation?: boolean;
   activation?: (text: string) => ActivationDecision;
   onEvent?: (event: VoiceEvent) => void;
+  recordEvents?: boolean;
   sttEngine?: string;
 };
 
@@ -92,6 +93,8 @@ type Utterance = {
   capturedAt?: number;
   text?: Promise<{ text?: string | null; error?: unknown }>;
 };
+
+type TurnRef = { utterance: number; requestId: string };
 
 export class Conversation {
   private recordings = new WeakMap<Float32Array, Blob>();
@@ -119,16 +122,21 @@ export class Conversation {
   private trace = new VoiceTrace();
   private finalized = new WeakMap<object, number>();
   private detectorPhase = new WeakMap<object, string>();
-  private utteranceIds = new WeakMap<Float32Array, number>();
-  private audioIds = new WeakMap<Blob, number>();
+  private utteranceIds = new WeakMap<Float32Array, TurnRef>();
+  private audioIds = new WeakMap<Blob, TurnRef>();
+  private detecting = new WeakMap<object, TurnRef>();
+  private lastVoice = new WeakMap<object, number>();
+  private currentTurn?: TurnRef;
   private utteranceSequence = 0;
   private currentText = "";
   private get queuesEnabled() { return this.options.listenWhileThinking && this.options.queueMode !== "sequential"; }
   event(name: VoiceEventName, details?: VoiceEventDetails) {
+    if (this.options.recordEvents === false) return;
     const event = this.trace.add(name, details);
     this.options.onEvent?.(event);
   }
   get events() { return this.trace.events; }
+  turnOf(audio: Blob) { return this.audioIds.get(audio); }
 
   setPlayback(text: string) {
     this.playback = (this.playback + " " + text).slice(-2400);
@@ -148,7 +156,7 @@ export class Conversation {
     if (phase === "thinking" && this.queuesEnabled)
       phase = this.pending.length ? "queued" : "thinking_listening";
     // Never retain a partial microphone phrase across our own audio playback.
-    if (phase === "speaking") { if (this.phase !== "speaking") this.event("response_started"); this.segmenter?.reset(); this.vad?.reset(); }
+    if (phase === "speaking") { if (this.phase !== "speaking") this.event("response_started", this.currentTurn); this.segmenter?.reset(); this.vad?.reset(); }
     if (phase !== "speaking") { this.bargeSegmenter?.reset(); this.bargeController?.abort(); }
     this.phase = phase;
     this.options.onPhase(phase);
@@ -197,7 +205,8 @@ export class Conversation {
         this.event("vad_fallback_rms", { engine: "rms", reason: "unsupported_sample_rate" });
         this.options.onWarning?.("Частота захвата отличается от 16 кГц. Используется резервный RMS-детектор.");
       }
-      this.segmenter = this.vad ? new EndpointDetector(this.options.capture.sampleRate, { ...this.options.speech, mode: this.options.endpointMode }, this.options.smartTurn, (audio) => this.accept(audio), (name, details) => this.event(name, details)) : new SpeechSegmenter(
+      this.segmenter = this.vad ? new EndpointDetector(this.options.capture.sampleRate, { ...this.options.speech, mode: this.options.endpointMode }, this.options.smartTurn, (audio) => this.accept(audio),
+        (name, details) => this.event(name, { ...details, ...(this.segmenter && this.detecting.get(this.segmenter)) })) : new SpeechSegmenter(
         this.options.capture.sampleRate,
         this.options.speech,
       );
@@ -239,6 +248,11 @@ export class Conversation {
     this.segmenter = new SpeechSegmenter(this.options.capture.sampleRate, { ...this.options.speech, noiseCalibrationMs: 0 });
     this.bargeSegmenter = this.options.onBarge ? new SpeechSegmenter(this.options.capture.sampleRate, { threshold: (this.options.speech?.threshold ?? 0.015) * 1.4, silenceMs: 450, minimumSpeechMs: 300, maximumSpeechMs: 6000, preRollMs: 320 }) : null;
     const replacement = this.phase === "speaking" ? this.bargeSegmenter : this.segmenter;
+    if (current && replacement && previous?.speaking) {
+      const ref = this.detecting.get(current), last = this.lastVoice.get(current);
+      if (ref) this.detecting.set(replacement, ref);
+      if (last !== undefined) this.lastVoice.set(replacement, last);
+    }
     if (previous && replacement instanceof SpeechSegmenter) replacement.resume(previous);
     this.options.onWarning?.(`Включён резервный RMS (${reason}). Подтверждённая речь сохранена; Silero проверится при следующем запуске разговора.`);
     for (const frame of pending) this.receiveScored(frame);
@@ -271,7 +285,7 @@ export class Conversation {
     const utterance = this.segmenter instanceof EndpointDetector ? this.segmenter.push(frame, score) : this.segmenter.push(frame);
     this.detected(this.segmenter, wasSpeaking, utterance);
     if (this.segmenter instanceof EndpointDetector) this.diagnostic = { ...this.diagnostic, ...this.segmenter.diagnostics };
-    else this.diagnostic = { ...this.diagnostic, engine: "rms", score: undefined, level: Math.sqrt(frame.reduce((sum, value) => sum + value * value, 0) / Math.max(1, frame.length)), durationMs: this.segmenter.durationMs, silenceMs: utterance ? this.segmenter.lastEndPauseMs : this.segmenter.pauseMs, lastVoiceAgoMs: this.segmenter.pauseMs, reason: utterance ? this.segmenter.finalization?.reason : this.diagnostic.reason, phase: this.segmenter.isSpeaking ? this.segmenter.pauseMs >= 160 ? "pause" : "speech" : "waiting" };
+    else this.diagnostic = { ...this.diagnostic, engine: "rms", score: undefined, level: this.segmenter.lastLevel, durationMs: this.segmenter.durationMs, silenceMs: utterance ? this.segmenter.lastEndPauseMs : this.segmenter.pauseMs, lastVoiceAgoMs: this.segmenter.pauseMs, reason: utterance ? this.segmenter.finalization?.reason : this.diagnostic.reason, phase: this.segmenter.isSpeaking ? this.segmenter.pauseMs >= 160 ? "pause" : "speech" : "waiting" };
     this.report();
     if (this.segmenter.calibrating) return;
     if (utterance) {
@@ -282,22 +296,44 @@ export class Conversation {
     const phase = this.segmenter instanceof EndpointDetector && this.segmenter.checking ? "checking" : this.diagnostic.phase === "pause" ? "pause" : this.segmenter.isSpeaking ? "hearing" : "listening";
     if (phase !== this.phase) this.transition(phase);
   }
+  private newTurn(): TurnRef {
+    return { utterance: ++this.utteranceSequence, requestId: crypto.randomUUID() };
+  }
   private id(samples: Float32Array) {
     let id = this.utteranceIds.get(samples);
-    if (!id) { id = ++this.utteranceSequence; this.utteranceIds.set(samples, id); }
+    if (!id) { id = this.newTurn(); this.utteranceIds.set(samples, id); }
     return id;
   }
   private detected(detector: SpeechSegmenter | EndpointDetector, wasSpeaking: boolean, samples: Float32Array | null, role = "main") {
     const engine = detector instanceof EndpointDetector ? "silero" : "rms";
-    if (!wasSpeaking && detector.isSpeaking) this.event("speech_started", { engine, role });
-    const phase = detector instanceof EndpointDetector ? detector.diagnostics.phase : detector.pauseMs >= 160 && detector.isSpeaking ? "pause" : "speech";
-    if (phase === "pause" && this.detectorPhase.get(detector) !== "pause") this.event("pause_detected", { engine, role });
+    if (!wasSpeaking && detector.isSpeaking) {
+      const ref = this.newTurn();
+      this.detecting.set(detector, ref);
+      this.lastVoice.delete(detector);
+      this.event("speech_started", { engine, role, ...ref });
+    }
+    const ref = this.detecting.get(detector);
+    const vad = detector instanceof EndpointDetector ? detector.diagnostics : undefined;
+    const pause = detector instanceof SpeechSegmenter ? detector.pauseMs : detector.diagnostics.silenceMs;
+    // Measure the last scored speech frame in renderer time. A burst of queued
+    // PCM is not wall-clock silence and must never be subtracted as such.
+    if (detector.isSpeaking && !pause && this.options.recordEvents !== false) this.lastVoice.set(detector, performance.now());
+    const phase = vad?.phase ?? (pause >= 160 && detector.isSpeaking ? "pause" : "speech");
+    if (phase === "pause" && this.detectorPhase.get(detector) !== "pause") this.event("pause_detected", { engine, role, ...ref });
     this.detectorPhase.set(detector, phase);
     const end = detector.finalization;
     if (end && this.finalized.get(detector) !== end.sequence) {
       this.finalized.set(detector, end.sequence);
       if (!end.accepted) this.diagnostic.reason = "too_short";
-      this.event(end.accepted ? "utterance_finalized" : "utterance_rejected", { engine, role, reason: end.accepted ? end.reason : "too_short", durationMs: samples ? samples.length / this.options.capture.sampleRate * 1000 : end.durationMs, voicedMs: end.voicedMs, ...(samples ? { utterance: this.id(samples) } : {}) });
+      const id = ref ?? this.newTurn(), last = this.lastVoice.get(detector);
+      if (samples) this.utteranceIds.set(samples, id);
+      this.detecting.delete(detector);
+      this.lastVoice.delete(detector);
+      this.event(end.accepted ? "utterance_finalized" : "utterance_rejected", {
+        engine, role, ...id, reason: end.accepted ? end.reason : "too_short",
+        durationMs: samples ? samples.length / this.options.capture.sampleRate * 1000 : end.durationMs,
+        voicedMs: end.voicedMs, endLagMs: last === undefined || end.reason === "maximum" ? undefined : performance.now() - last,
+      });
     }
   }
   private report(force = false) {
@@ -343,7 +379,7 @@ export class Conversation {
       parent.throwIfAborted();
       const began = performance.now();
       const seconds = Math.max(0, audio.size - 44) / (2 * this.options.capture.sampleRate);
-      const metadata = { utterance: this.audioIds.get(audio), durationMs: seconds * 1000, engine: this.options.sttEngine, role: "main" };
+      const metadata = { ...this.turnOf(audio), durationMs: seconds * 1000, engine: this.options.sttEngine, role: "main" };
       this.event("stt_started", metadata);
       const limit = this.options.sttTimeoutMs ?? Math.min(90000, Math.max(20000, seconds * 2500));
       let timer: ReturnType<typeof setTimeout>;
@@ -364,7 +400,7 @@ export class Conversation {
         if (!text.trim()) { this.event("stt_empty", { ...metadata, reason: "empty" }); return ""; }
         const decision = this.options.activation?.(text) ?? { accepted: true, reason: "caller_verified" };
         if (this.working && this.currentText && text.trim().toLocaleLowerCase("ru-RU") === this.currentText) {
-          this.event("request_cancelled", { reason: "duplicate_queued" }); return "";
+          this.event("request_cancelled", { ...metadata, reason: "duplicate_queued" }); return "";
         }
         this.event(decision.accepted ? "activation_accepted" : "activation_rejected", { ...metadata, reason: decision.reason, required: this.options.requireActivation });
         return decision.accepted ? text : "";
@@ -406,6 +442,7 @@ export class Conversation {
     const controller = new AbortController();
     this.controller = controller;
     this.working = true;
+    const turn = this.currentTurn = this.id(utterance.samples);
     this.turnCapturedAt = utterance.capturedAt ?? performance.now(); this.firstAudio = false;
     this.playback = "";
     this.transition("transcribing");
@@ -428,7 +465,7 @@ export class Conversation {
         if (!recognized) return;
       }
       if (!this.active || version !== this.version || controller.signal.aborted) return;
-      if (recognized && utterance.excludeText && recognized.trim().toLocaleLowerCase("ru-RU") === utterance.excludeText) { this.event("request_cancelled", { reason: "duplicate_queued" }); return; }
+      if (recognized && utterance.excludeText && recognized.trim().toLocaleLowerCase("ru-RU") === utterance.excludeText) { this.event("request_cancelled", { ...turn, reason: "duplicate_queued" }); return; }
       this.currentText = recognized?.trim().toLocaleLowerCase("ru-RU") || "";
       await this.options.onTurn(
         this.blob(utterance.samples),
@@ -442,7 +479,7 @@ export class Conversation {
             this.transition(phase);
         },
         recognized ?? undefined,
-        this.id(utterance.samples),
+        turn.utterance,
       );
       if (!this.active || version !== this.version) return;
       if (this.phase === "speaking") {
@@ -464,7 +501,7 @@ export class Conversation {
         controller.abort();
         this.dropQueue();
         this.segmenter?.reset(); this.bargeSegmenter?.reset(); this.vad?.reset();
-        this.event("turn_recovered", { reason: "turn_error" });
+        this.event("turn_recovered", { ...turn, reason: "turn_error" });
         this.options.onRecover?.(error);
         if (wasSpeaking) {
           this.cooling = true;
@@ -473,11 +510,12 @@ export class Conversation {
       }
     } finally {
       if (this.active && version === this.version) {
+        this.currentTurn = undefined;
         this.working = this.cooling = false;
         this.currentText = "";
         this.pending = this.pending.filter((item) => {
           const fresh = performance.now() - (item.capturedAt ?? performance.now()) <= (this.options.pendingMaxAgeMs ?? 15000);
-          if (!fresh) this.event("request_cancelled", { reason: "queued_expired" });
+          if (!fresh) this.event("request_cancelled", { ...this.id(item.samples), reason: "queued_expired" });
           return fresh;
         });
         const next = this.pending.shift();
@@ -507,6 +545,7 @@ export class Conversation {
         this.phase === "speaking" &&
         !controller.signal.aborted
       ) {
+        this.event("request_cancelled", { ...this.currentTurn, reason: "barge_in" });
         this.controller?.abort();
         this.dropQueue();
         this.pending = [{ samples, text: Promise.resolve({ text: accepted }), capturedAt }];
@@ -555,7 +594,7 @@ export class Conversation {
   /** Interrupt just the current answer, retaining the explicitly enabled session. */
   interrupt() {
     if (!this.active || this.phase === "preparing") return;
-    this.event("request_cancelled", { reason: "user_cancelled" });
+    this.event("request_cancelled", { ...this.currentTurn, reason: "user_cancelled" });
     this.controller?.abort();
     this.bargeController?.abort();
     this.dropQueue();
@@ -577,7 +616,8 @@ export class Conversation {
     this.options.onError(error);
   }
   async stop(reason = "user_cancelled") {
-    if (this.active) { this.event("request_cancelled", { reason }); this.event("session_stopped", { reason }); }
+    if (this.active) { this.event("request_cancelled", { ...this.currentTurn, reason }); this.event("session_stopped", { reason }); }
+    this.currentTurn = undefined;
     this.active = false;
     this.version++;
     this.reportPcm(false);

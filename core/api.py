@@ -1,4 +1,4 @@
-from contextlib import asynccontextmanager, aclosing, contextmanager, nullcontext
+from contextlib import asynccontextmanager, aclosing, contextmanager, ExitStack, nullcontext
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -227,6 +227,8 @@ class SpeechBody(TextBody):
     openvoice_enabled: bool | None = None
     openvoice_voice: Literal["mita", "kind-mita", "serena", "custom"] | None = None
     setup_probe: bool = False
+    # One voice turn can have many independent, individually cancellable chunks.
+    turn_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$")
 
 
 class SpeechStopBody(BaseModel):
@@ -419,7 +421,7 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
     app.state.music = music_player
     app.state.music_meter = MusicMeter(lambda: store.settings().avatar_music)
     app.state.chatgpt = chatgpt
-    app.add_middleware(CORSMiddleware, allow_origins=["http://127.0.0.1:5173", "app://wileyai"], allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"], allow_headers=["Authorization", "Content-Type"], expose_headers=["X-Wiley-TTS-Device", "Retry-After", "X-Wiley-Exported", "X-Wiley-Skipped"])
+    app.add_middleware(CORSMiddleware, allow_origins=["http://127.0.0.1:5173", "app://wileyai"], allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"], allow_headers=["Authorization", "Content-Type"], expose_headers=["X-Wiley-TTS-Device", "X-Wiley-First-PCM-Ms", "Retry-After", "X-Wiley-Exported", "X-Wiley-Skipped"])
 
     @app.middleware("http")
     async def authenticate(request: Request, call_next):
@@ -1724,7 +1726,8 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
         return {"ok": True}
 
     @app.post("/voice/transcribe")
-    async def transcribe(file: UploadFile = File(...), trace: bool = Form(False)):
+    async def transcribe(file: UploadFile = File(...), trace: bool = Form(False),
+                         turn_id: str | None = Form(None, pattern=r"^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$")):
         nonlocal transcription_job
         data = await file.read(10 * 1024 * 1024 + 1)
         await file.close()
@@ -1759,6 +1762,8 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
             result["recognition_id"] = recognition_id
         if config.voice_diagnostics:
             result["diagnostics"] = {"engine": config.stt_model, "stt_ms": round((time.monotonic() - started) * 1000)}
+            if trace and turn_id:
+                result["diagnostics"]["turn_id"] = turn_id
         return result
 
     @app.get("/voice/endpoint/status")
@@ -1837,7 +1842,14 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
         selected_voice = body.voice if body.voice is not None else config.tts_voice
         import uuid
         request_id = body.request_id or uuid.uuid4().hex
+        pcm_begin = time.perf_counter() if config.voice_diagnostics and body.turn_id else None
+        first_pcm_ms = None
         def report(phase):
+            nonlocal first_pcm_ms
+            if phase == "first_pcm":
+                if pcm_begin is not None and first_pcm_ms is None:
+                    first_pcm_ms = round((time.perf_counter() - pcm_begin) * 1000, 3)
+                return
             if request_id in voice.setup_speech_phases:
                 voice.setup_speech_phases[request_id] = phase
         engine = body.engine or config.tts_engine
@@ -1864,7 +1876,7 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
                     report("synthesizing")
                 with monitor.activity("tts:" + engine):
                     return await voice.render(body.text, selected_voice, engine, request_id, **options)
-            if body.setup_probe:
+            if body.setup_probe or (pcm_begin is not None and not convert):
                 options["phase"] = report
             return await voice.render(body.text, selected_voice, engine, request_id, **options)
         if body.setup_probe:
@@ -1884,6 +1896,8 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
                 raise
             device = getattr(audio, "device", "")
             headers = {"X-Wiley-TTS-Device": device} if device in {"cpu", "cuda"} else {}
+            if first_pcm_ms is not None and not convert:
+                headers["X-Wiley-First-PCM-Ms"] = str(first_pcm_ms)
             return Response(audio, media_type=getattr(audio, "media_type", "audio/wav"), headers=headers)
         finally:
             voice.setup_speech_phases.pop(request_id, None)
@@ -2052,10 +2066,17 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
         except TimeoutError:
             raise HTTPException(409, str(ProviderFailure("queue_timeout"))) from None
         queue_ms = round((time.perf_counter() - queued_at) * 1000, 2)
+        command_resources = ExitStack()
         try:
+            # Keep SQLite from closing its last WAL handle between each journal
+            # write. Scope this to a single voice playback control, not LLM work.
+            if (body.mode == "conversation" and media_request is not None
+                    and media_request.action in {"play", "pause", "stop", "next", "previous"}):
+                command_resources.enter_context(chat_store.voice_command_window())
             user = chat_store.add_message("user", original_text)
-        except Exception:
+        except BaseException:
             chat_lock.release()
+            command_resources.close()
             raise
         state = {"id": body.request_id or user["id"], "cancel": asyncio.Event(), "done": asyncio.Event(), "conversation_id":chat_store.conversation_id, "mode":body.mode}
         active_chat = state
@@ -2069,11 +2090,27 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
                 active_chat = None
             chat_lock.release()
             state["done"].set()
+            command_resources.close()
 
         async def generate():
             began = time.perf_counter()
             llm_ms = 0.0
             answer_timing = {"queue_ms": queue_ms}
+            if current.voice_diagnostics:
+                # All offsets in answer_timing refer to this generator, *not*
+                # the renderer clock. Include the preceding route/queue interval.
+                answer_timing["generator_offset_ms"] = round((began - interpretation_started) * 1000, 3)
+
+            def mark_action(stage):
+                if current.voice_diagnostics:
+                    answer_timing.setdefault(stage, round((time.perf_counter() - began) * 1000, 3))
+
+            async def measured_media(*args, **kwargs):
+                mark_action("action_begin_ms")
+                result = await media_manager.run_action(media, *args, **kwargs)
+                if result.get("status") == "confirmed":
+                    mark_action("action_confirmed_ms")
+                return result
             committed = False
             visible_answer = []
             completion_reason = "interrupted"
@@ -2148,7 +2185,7 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
                 yield event("speech_result", action=response.event())
                 if current.voice_diagnostics:
                     yield event("voice_timing", request_id=state["id"], interpretation_ms=round(interpretation_ms, 2),
-                                **({"llm_ms": round(llm_ms, 2)} if llm_ms else {}))
+                                **({"llm_ms": round(llm_ms, 2)} if llm_ms else {}), **answer_timing)
                 yield event("done", message=assistant, seconds=round(time.perf_counter() - began, 2), changed=[])
 
             async def connect_music(restart):
@@ -2232,11 +2269,13 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
                             await after_music_open(value)
                         return
                 if value["kind"] != "app":
+                    mark_action("action_begin_ms")
                     await run_step(open_tools, value, open_progress, open_outcomes, request_id=state["id"])
                     return
                 loop = asyncio.get_running_loop()
                 started = asyncio.Event()
                 launch_began = time.perf_counter()
+                mark_action("action_begin_ms")
                 operation = asyncio.create_task(run_step(open_tools, value, open_progress, open_outcomes, on_dispatch=lambda: loop.call_soon_threadsafe(started.set), request_id=state["id"]))
                 notification = asyncio.create_task(started.wait())
                 try:
@@ -2244,6 +2283,8 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
                     if started.is_set() and not state["cancel"].is_set() and not await request.is_disconnected():
                         yield event("speech_start", text=f"Запускаю {action_response.target_name(value['label'])}.")
                     await operation
+                    if open_outcomes and open_outcomes[-1]["status"] in {"process_started", "already_running"}:
+                        mark_action("action_confirmed_ms")
                     if open_outcomes: open_outcomes[-1]["details"]["launch_ms"] = round((time.perf_counter()-launch_began)*1000, 2)
                     await after_music_open(value)
                 finally:
@@ -2342,7 +2383,7 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
                             if linked.get("connected") and not state["cancel"].is_set():
                                 resumed = (None if selected_request and selected_request.scope == "connection" else selected_request) or (media_manager.MediaRequest("wave", "song", "Яндекс Музыка") if selected_request is None and store.settings().yandex_auto_play else None)
                                 if resumed:
-                                    result = await media_manager.run_action(media, resumed, request_id=state["id"], allow_launch=False)
+                                    result = await measured_media(resumed, request_id=state["id"], allow_launch=False)
                         except (ValueError, OSError) as error:
                             result = music_failure(error)
                     elif media_followup and media_followup.get("reply"):
@@ -2358,7 +2399,7 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
                             selected_request = media_manager.MediaRequest(selected_request.action, selected_request.scope, "Яндекс Музыка", selected_request.value, selected_request.query)
                         confirmed = choice.get("id", "") if time.time() - choice.get("created", 0) < 300 else ""
                         try:
-                            result = await media_manager.run_action(media, selected_request, confirmed, state["id"])
+                            result = await measured_media(selected_request, confirmed, state["id"])
                             if result.get("media", {}).get("id"):
                                 dialogue = chat_store.dialogue()
                                 dialogue["media_choice"] = {"id": result["media"]["id"], "created": time.time(), "request_id": state["id"]}
@@ -2492,14 +2533,20 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
                         return
                 elif music_request is not None:
                     yield event("stage", text="Ищу песню в Яндекс Музыке…" if music_request.action == "search_play" else "Передаю команду Яндекс Музыке и проверяю результат…")
+                    mark_action("action_begin_ms")
                     music_result = await run_music(music_player, music_request, audio_progress)
+                    if music_result.get("confirmed") is True:
+                        mark_action("action_confirmed_ms")
                     audio_outcomes.append({"action": music_request.action, "result": music_result})
                     answer = music_result["text"]
                     yield event("delta", text=answer)
                 elif (audio := resolve_audio(text, current.name)) is not None:
                     # A pending opening choice must never swallow an explicit audio
                     # command. No model inference or document text is used here.
+                    mark_action("action_begin_ms")
                     answer = await run_audio(audio_tools, audio, audio_progress, audio_outcomes, request_id=state["id"])
+                    if current.voice_diagnostics and audio_outcomes and action_response.audio_result(audio_outcomes[-1], answer, current.grammatical_gender).status == "confirmed":
+                        mark_action("action_confirmed_ms")
                     yield event("delta", text=answer)
                 elif audio_followup is not None:
                     if audio_followup.semantic: await semantic_check(audio_followup.intent_gate)
@@ -2507,7 +2554,7 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
                         corrected = media_manager.MediaRequest(audio_followup.action.action, target=audio_followup.media_target if audio_followup.intent_gate else "Яндекс Музыка" if audio_followup.target == "yandex" else "", value=audio_followup.action.value)
                         try:
                             if state["cancel"].is_set() or await request.is_disconnected(): raise asyncio.CancelledError
-                            result = await media_manager.run_action(media, corrected, request_id=state["id"])
+                            result = await measured_media(corrected, request_id=state["id"])
                         except (ValueError, OSError):
                             result = {"text": "Не удалось управлять этим плеером. Повторная команда не отправлялась.", "status": "failed"}
                         spoken = result.get("spoken", result["text"])
@@ -2788,7 +2835,7 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
                     if current.voice_diagnostics: yield event("voice_diagnostic",text=f"Intent Gate: {gated.kind}; инструмент: {gated.tool or 'нет'}; причина: {gated.reason}; классификация: {gated.milliseconds:.0f} мс.")
                     trace["route"].update(tool=gated.tool or "conversation", intent=gated.kind, fallback_reason=gated.reason)
                     if gated.media:
-                        try: result = await media_manager.run_action(media, gated.media, request_id=state["id"], allow_launch=False)
+                        try: result = await measured_media(gated.media, request_id=state["id"], allow_launch=False)
                         except (ValueError, OSError) as error: result = music_failure(error)
                         async for update in local_response(action_response.ActionResponse("media", result.get("status", "unconfirmed"), gated.media.target, result["text"], result.get("spoken", result["text"]), {k:result[k] for k in ("state", "selected", "verification", "query", "diagnostics") if k in result}), gated.media, result.get("candidates"), semantic=True, restart=bool(result.get("restart_required")), gate=True):
                             yield update
@@ -3167,7 +3214,7 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
                     trace["answer_timing"] = answer_timing
                 if trace["intent"] or action_turn or trace["status"] != "not_a_command" or current.intent_gate:
                     trace["outcomes"] = [*open_outcomes, *audio_outcomes]
-                    trace["steps"].extend({"phase": item["kind"], "status": item["status"], "details": json.loads(item["details"])} for item in store.list("actions", 100) if json.loads(item["details"]).get("request_id") == state["id"] and item["kind"] != "command.trace")
+                    trace["steps"].extend(store.recent_action_steps(state["id"]))
                     trace["elapsed_ms"] = round((time.perf_counter() - began) * 1000)
                     store.audit("command.trace", user["id"], trace["status"], trace)
 

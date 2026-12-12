@@ -67,12 +67,17 @@ for (const mode of ["normal", "music-smart", "music-smart-missing", "worker-erro
         };
       }, mode);
       let stt = 0, turns = 0, tts = 0; const records: object[] = [];
+      const requestIds: string[] = [];
       await page.route("**/voice/prepare", (route) => route.fulfill({ json: { ok: true } }));
       await page.route("**/voice/endpoint/check", (route) => route.fulfill({ json: mode === "music-smart-missing" ? { available: false, reason: "not_installed" } : { available: true, complete: true, milliseconds: 3 } }));
       await page.route("**/voice/endpoint/release", (route) => route.fulfill({ json: { ok: true } }));
       await page.route("**/voice/transcribe", async (route) => {
         stt++;
         const upload = route.request().postDataBuffer()!, offset = upload.indexOf(Buffer.from("RIFF"));
+        const id = /name="turn_id"\r\n\r\n([a-f0-9-]{36})\r\n/.exec(upload.toString("latin1"))?.[1];
+        expect(id).toBeTruthy();
+        expect(requestIds).not.toContain(id);
+        requestIds.push(id!);
         expect(offset).toBeGreaterThan(0); expect(upload.readUInt32LE(offset + 24)).toBe(16000); expect(upload.readUInt16LE(offset + 22)).toBe(1);
         const duration = upload.readUInt32LE(offset + 40) / 32;
         expect(duration).toBeGreaterThan(700); expect(duration).toBeLessThan(4000);
@@ -82,11 +87,18 @@ for (const mode of ["normal", "music-smart", "music-smart-missing", "worker-erro
       });
       await page.route("**/chat", (route) => {
         turns++; const request = route.request().postDataJSON(); expect(request.text.toLowerCase()).toBe("привет");
+        expect(request.request_id).toBe(requestIds[turns - 1]);
         const user = { id: "recovery-u" + turns, role: "user", content: request.text, created: new Date().toISOString() };
         const message = { id: "recovery-a" + turns, role: "assistant", content: "Я тебя слышу.", created: new Date().toISOString() };
         return route.fulfill({ contentType: "text/event-stream", body: [{ type: "user", message: user }, { type: "delta", text: message.content }, { type: "done", message }].map((event) => "data: " + JSON.stringify(event) + "\n\n").join("") });
       });
-      await page.route("**/voice/synthesize", (route) => { tts++; return route.fulfill({ contentType: "audio/wav", body: Buffer.from(wav(new Float32Array(3200), 16000)) }); });
+      await page.route("**/voice/synthesize", (route) => {
+        const payload = route.request().postDataJSON();
+        expect(payload.turn_id).toBe(requestIds[tts++]);
+        expect(payload.request_id).not.toBe(payload.turn_id);
+        return route.fulfill({ contentType: "audio/wav", headers: { "X-Wiley-First-PCM-Ms": "12.5",
+          "Access-Control-Expose-Headers": "X-Wiley-First-PCM-Ms" }, body: Buffer.from(wav(new Float32Array(3200), 16000)) });
+      });
       await page.getByRole("button", { name: "Начать разговор", exact: true }).click();
       const diagnostics = page.getByLabel("Диагностика голосового диалога", { exact: true });
       await expect.poll(() => stt, { timeout: 14000 }).toBe(1);
@@ -99,6 +111,12 @@ for (const mode of ["normal", "music-smart", "music-smart-missing", "worker-erro
         await expect.poll(() => tts, { timeout: 5000 }).toBe(1);
         await expect(diagnostics.locator('[data-voice-event="request_dispatched"]')).toBeVisible();
         await expect(diagnostics.locator('[data-voice-event="response_started"]')).toBeVisible();
+        const turn = diagnostics.locator('[data-voice-request="' + requestIds[0] + '"]');
+        await expect(turn.and(diagnostics.locator('[data-voice-event="turn_completed"]'))).toHaveCount(1);
+        const observed = await turn.evaluateAll(items => items.map(e => e.getAttribute("data-voice-event")));
+        expect(observed.filter(e => ["tts_requested", "tts_received", "play_requested", "tts_playing", "turn_completed"].includes(e!)))
+          .toEqual(["tts_requested", "tts_received", "play_requested", "tts_playing", "turn_completed"]);
+        await expect(diagnostics.locator('[data-voice-event="tts_received"]').first()).toHaveAttribute("data-pcm-ms", "12.5");
         expect(turns).toBe(1);
       }
       await expect(page.locator(".conversation-phase")).toHaveText(music ? "Жду обращения" : "Ожидаю следующую реплику");

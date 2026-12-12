@@ -58,6 +58,7 @@ export async function playAudio(
   deviceId: string,
   signal: AbortSignal,
   onPlaying?: () => void,
+  onSubmit?: () => void,
 ) {
   signal.throwIfAborted();
   const url = URL.createObjectURL(blob);
@@ -88,6 +89,7 @@ export async function playAudio(
         reject(new Error("Не удалось воспроизвести озвучку"));
       };
       signal.addEventListener("abort", cancel, { once: true });
+      onSubmit?.();
       void audio
         .play()
         .then(() => {

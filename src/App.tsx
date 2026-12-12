@@ -39,7 +39,7 @@ import { SemanticSearch } from "./SemanticSearch";
 import { BackgroundSettings } from "./BackgroundSettings";
 import { WeatherBar } from "./WeatherBar";
 import { activated, inspectActivation, playbackEcho } from "./voice/activation";
-import type { VoiceEvent } from "./voice/diagnostics";
+import type { CoreTiming, SpeechTimingStage, VoiceEvent } from "./voice/diagnostics";
 import { reasonLabels } from "./voice/diagnostics";
 import { activationPolicy, sessionPolicy, type VoiceSessionPolicy } from "./voice/policy";
 import { VoicePolicyStatus } from "./voice/VoicePolicyStatus";
@@ -1212,8 +1212,9 @@ export function App() {
     config: Settings,
     signal?: AbortSignal,
     onSpeaking?: (text: string) => void | Promise<void>,
-    onSpeechTiming?: (stage: "tts_requested" | "tts_playing") => void,
+    onSpeechTiming?: (stage: SpeechTimingStage, firstPcmMs?: number) => void,
     explicitSample = false,
+    turnId?: string,
   ) {
     if (config.tts_engine === "cloud" && !explicitSample) {
       config = { ...config, tts_engine: "sapi", tts_voice: "" };
@@ -1228,7 +1229,9 @@ export function App() {
     const output = new SpeechOutput<Blob>(
       async (text, signal) => {
         const began = performance.now();
-        if (!synthesisMarked && !signal.aborted) {
+        const first = !synthesisMarked && !signal.aborted;
+        let firstPcmMs: number | undefined;
+        if (first) {
           synthesisMarked = true;
           onSpeechTiming?.("tts_requested");
         }
@@ -1256,7 +1259,10 @@ export function App() {
             openvoice_enabled: !!usesOpenVoice(config),
             openvoice_voice: config.openvoice_voice,
           },
+          undefined,
+          first && turnId && onSpeechTiming ? { turnId, firstPcm: ms => { firstPcmMs = ms; } } : undefined,
         );
+        if (first && !signal.aborted && generation === speechGeneration.current) onSpeechTiming?.("tts_received", firstPcmMs);
         if (config.voice_diagnostics && !signal.aborted) setVoiceDiagnostics((value) => value && ({ ...value, ttsMs: performance.now() - began }));
         return audio;
       },
@@ -1276,6 +1282,10 @@ export function App() {
                 setLiveSpeechEngine(config.tts_engine);
                 setSpeechPhase("playing");
               }
+            },
+            () => {
+              if (!playbackMarked && !signal.aborted && generation === speechGeneration.current)
+                onSpeechTiming?.("play_requested");
             },
           );
         } finally {
@@ -1339,7 +1349,9 @@ export function App() {
       speechConfig?: Settings;
       recognitionId?: string;
       requestId?: string;
-      onSpeechTiming?: (stage: "tts_requested" | "tts_playing") => void;
+      onSpeechTiming?: (stage: SpeechTimingStage, firstPcmMs?: number) => void;
+      onCoreTiming?: (timing: CoreTiming) => void;
+      onConfirmed?: () => void;
       onSpeaking?: (text: string) => void | Promise<void>;
       onExecuting?: () => void;
       onDispatched?: () => void;
@@ -1408,7 +1420,7 @@ export function App() {
         config &&
         (force || options.conversation || config.speak_answers)
       )
-        output = startSpeech(config, controller.signal, options.onSpeaking, options.onSpeechTiming);
+        output = startSpeech(config, controller.signal, options.onSpeaking, options.onSpeechTiming, false, options.requestId);
       return output;
     };
     const speech = new TurnSpeech<Blob>(config?.action_speech || "brief", startOutput, controller.signal);
@@ -1439,11 +1451,15 @@ export function App() {
           if (chatId !== activeChatRef.current) return;
           if (controller.signal.aborted) return;
           speech.event(event);
+          if (event.type === "speech_result" && ["confirmed", "already_running", "process_started"].includes(event.action?.status || ""))
+            options.onConfirmed?.();
           if (event.type === "live_stage" && event.stage && event.source) publish(event.stage, event.source);
-          if (event.type === "voice_timing" && config?.voice_diagnostics && options.conversation)
+          if (event.type === "voice_timing" && config?.voice_diagnostics && options.conversation) {
+            options.onCoreTiming?.(event);
             setVoiceDiagnostics((value) => value && ({ ...value, interpretationMs: event.interpretation_ms, llmMs: event.llm_ms,
               firstOutputMs: event.model_first_ms !== undefined && event.model_begin_ms !== undefined
                 ? event.model_first_ms - event.model_begin_ms : undefined }));
+          }
           if (event.type === "speech_mode" && event.mode === "action") {
             publish("executing");
             options.onExecuting?.();
@@ -1634,6 +1650,8 @@ export function App() {
         const data = new FormData();
         data.append("file", audio, "utterance.wav");
         data.append("trace", "true");
+        const turn = session?.turnOf(audio);
+        if (config.voice_diagnostics && turn) data.append("turn_id", turn.requestId);
         const result = await request<{ text: string; rejected_reason?: string; rejected_characters?: number; recognition_id?: string; diagnostics?: { engine: string; stt_ms: number } }>(
           "/voice/transcribe",
           "POST",
@@ -1657,6 +1675,7 @@ export function App() {
         requireActivation: mainActivation.required,
         activation: (text) => inspectActivation(text, config.conversation_wake_word, mainActivation.required, config.stt_environment === "music"),
         sttEngine: config.stt_model,
+        recordEvents: config.voice_diagnostics,
         onEvent: (event) => { if (voiceTraceEpoch.current === epoch) setVoiceEvents((events) => [...events.slice(-79), event]); },
         createVad: config.conversation_vad === "rms" ? undefined : createLocalVad,
         endpointMode: config.conversation_endpoint_mode,
@@ -1678,25 +1697,26 @@ export function App() {
         onBarge: config.conversation_barge_in
           ? async (audio, signal, playback) => {
               const began = performance.now();
-              session?.event("stt_started", { role: "barge", durationMs: Math.max(0, audio.size - 44) / 32 });
+              const ref = { ...session?.turnOf(audio), role: "barge" };
+              session?.event("stt_started", { ...ref, durationMs: Math.max(0, audio.size - 44) / 32 });
               let text: string;
               try {
                 const result = await transcribe(audio, signal); signal.throwIfAborted();
-                if (typeof result !== "string") { session?.event("stt_rejected", { role: "barge", reason: result.rejectionReason, characters: result.rejectedCharacters }); return null; }
+                if (typeof result !== "string") { session?.event("stt_rejected", { ...ref, reason: result.rejectionReason, characters: result.rejectedCharacters }); return null; }
                 text = result;
               }
-              catch (error) { session?.event(signal.aborted ? "request_cancelled" : "stt_failed", { role: "barge", reason: signal.aborted ? "user_cancelled" : "stt_error" }); throw error; }
-              session?.event("stt_completed", { role: "barge", characters: text.length, milliseconds: performance.now() - began });
-              if (!text.trim()) { session?.event("stt_empty", { role: "barge", reason: "empty" }); return null; }
+              catch (error) { session?.event(signal.aborted ? "request_cancelled" : "stt_failed", { ...ref, reason: signal.aborted ? "user_cancelled" : "stt_error" }); throw error; }
+              session?.event("stt_completed", { ...ref, characters: text.length, milliseconds: performance.now() - began });
+              if (!text.trim()) { session?.event("stt_empty", { ...ref, reason: "empty" }); return null; }
               const decision = inspectActivation(text, config.conversation_wake_word, activationPolicy(config, "barge").required, config.stt_environment === "music");
               if (
                 !decision.accepted ||
                 playbackEcho(text, playback)
               ) {
-                session?.event("activation_rejected", { role: "barge", reason: decision.accepted ? "playback_echo" : decision.reason, required: true });
+                session?.event("activation_rejected", { ...ref, reason: decision.accepted ? "playback_echo" : decision.reason, required: true });
                 return null;
               }
-              session?.event("activation_accepted", { role: "barge", reason: "addressed", required: true });
+              session?.event("activation_accepted", { ...ref, reason: "addressed", required: true });
               setNotice(
                 `Обращение распознано за ${Math.round(performance.now() - began)} мс. Прерываю текущий ответ.`,
               );
@@ -1784,15 +1804,18 @@ export function App() {
             undefined,
             signal,
           );
-          const requestId = crypto.randomUUID();
+          const requestId = session?.turnOf(audio)?.requestId ?? crypto.randomUUID();
+          const trace = { requestId, utterance: utteranceId };
           const completed = await send(text, {
             signal,
             conversation: true,
             speechConfig: turnConfig,
             recognitionId: recognitionTickets.get(audio),
             requestId,
-            onDispatched: () => session?.event("request_dispatched", { requestId, utterance: utteranceId }),
-            onSpeechTiming: config.voice_diagnostics ? (stage) => session?.event(stage, { requestId, utterance: utteranceId }) : undefined,
+            onDispatched: () => session?.event("request_dispatched", trace),
+            onCoreTiming: core => session?.event("core_timing", { ...trace, core }),
+            onConfirmed: () => session?.event("action_confirmed", trace),
+            onSpeechTiming: config.voice_diagnostics ? (stage, firstPcmMs) => session?.event(stage, { ...trace, firstPcmMs }) : undefined,
             onSpeechFailure: (error) => session?.event("tts_failed", { requestId, utterance: utteranceId, reason: error.rateLimited ? "tts_rate_limited" : "tts_error", milliseconds: error.retryAfterMs }),
             onExecuting: () => phase("executing"),
             onSpeaking: async (text) => {
@@ -1805,9 +1828,10 @@ export function App() {
           if (signal.aborted)
             throw new DOMException("Разговор остановлен", "AbortError");
           if (!completed) {
-            session?.event("request_failed", { reason: "server_unavailable" });
+            session?.event("request_failed", { ...trace, reason: "server_unavailable" });
             throw new Error("Ответ не получен. Разговор активен; можно произнести новую фразу.");
           }
+          session?.event("turn_completed", trace);
         },
       });
       conversationStarting.current = null;

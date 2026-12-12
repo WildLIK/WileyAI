@@ -1,6 +1,25 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { SpeechSegmenter, rms, wav } from "../../src/voice/speech.ts";
+import { SpeechSegmenter, joinFrames, rms, wav } from "../../src/voice/speech.ts";
+
+test("endpoint and Smart Turn copy exactly their owned slice across partial frames", () => {
+  const frames = [[], [0, -1.5, 2], [0.2], [], [4, 5, 6, 7]].map(a => new Float32Array(a));
+  const all = joinFrames(frames);
+  for (const [from, to] of [[0, 0], [1, 6], [0, 7], [0, 12], [8, 3], [-5], [-80], [-3, -1], [4, 5]]) {
+    const part = joinFrames(frames, from, to);
+    assert.deepEqual(part, all.slice(from, to));
+    assert.equal(part.byteLength, part.buffer.byteLength);
+    part.fill(0);
+    assert.deepEqual(joinFrames(frames), all);
+  }
+});
+
+test("WAV clips and rounds signed samples exactly as the previous PCM16 path", () => {
+  const samples = Float32Array.of(-2, -1, -0.5, -0, 0, 0.125, 0.5, 1, 2, NaN);
+  const encoded = new DataView(wav(samples, 16000));
+  assert.deepEqual(Array.from(samples, (_, i) => encoded.getInt16(44 + 2*i, true)),
+    [-32768, -32768, -16384, 0, 0, 4095, 16383, 32767, 32767, 0]);
+});
 
 const frame = (volume = 0) => new Float32Array(320).fill(volume);
 function feed(segmenter: SpeechSegmenter, count: number, volume: number) {

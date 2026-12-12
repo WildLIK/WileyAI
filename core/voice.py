@@ -319,6 +319,7 @@ class Voice:
             if not parts:
                 raise ValueError("Нет текста для озвучки")
             pcm_parts = []
+            reported_pcm = False
             rate = 48000
             for part in parts:
                 check_cancelled(cancel)
@@ -326,11 +327,19 @@ class Voice:
                     for chunk in model.synthesize(part):
                         check_cancelled(cancel)
                         rate = chunk.sample_rate
-                        pcm_parts.append(chunk.audio_int16_bytes)
+                        pcm = chunk.audio_int16_bytes
+                        pcm_parts.append(pcm)
+                        if phase and pcm and not reported_pcm:
+                            phase("first_pcm")
+                            reported_pcm = True
                 else:
                     import numpy as np
                     audio = self.tts_model.apply_tts(text=part, speaker=speaker or "xenia", sample_rate=48000)
-                    pcm_parts.append((np.clip(audio.numpy(), -1, 1) * 32767).astype("<i2").tobytes())
+                    pcm = (np.clip(audio.numpy(), -1, 1) * 32767).astype("<i2").tobytes()
+                    pcm_parts.append(pcm)
+                    if phase and pcm and not reported_pcm:
+                        phase("first_pcm")
+                        reported_pcm = True
             check_cancelled(cancel)
             result = io.BytesIO()
             with wave.open(result, "wb") as output:

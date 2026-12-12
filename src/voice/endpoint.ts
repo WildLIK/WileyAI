@@ -70,10 +70,10 @@ export class EndpointDetector {
     const valid = this.voiced >= (this.options.minimumSpeechMs ?? 128);
     this.finalization = { sequence: (this.finalization?.sequence ?? 0) + 1, accepted: valid, durationMs: this.elapsed, voicedMs: this.voiced, reason };
     // Keep a short real tail, instead of sending an entire silence interval to STT.
-    const samples = joinFrames(this.frames).slice(0, Math.ceil((this.lastVoice + 200) * this.sampleRate / 1000));
+    const samples = valid ? joinFrames(this.frames, 0, Math.ceil((this.lastVoice + 200) * this.sampleRate / 1000)) : null;
     this.reset();
     this.diagnostic = { ...this.diagnostic, phase: "waiting", durationMs: 0, reason: valid ? reason : "too_short" };
-    return valid ? samples : null;
+    return samples;
   }
   push(samples: Float32Array, score = 0): Float32Array | null {
     if (!samples.length) return null;
@@ -112,7 +112,7 @@ export class EndpointDetector {
       this.onEvent?.("smart_turn_started", { durationMs: Math.min(8000, this.elapsed) });
       // One call per actual pause, with a bounded deadline. Audio is never sent
       // outside the local core, and resumed speech invalidates this decision.
-      const audio = joinFrames(this.frames).slice(-16000 * 8);
+      const audio = joinFrames(this.frames, -16000 * 8);
       let timer: ReturnType<typeof setTimeout>;
       const timeout = new Promise<null>((resolve) => {
         controller.signal.addEventListener("abort", () => { clearTimeout(timer); resolve(null); }, { once: true });

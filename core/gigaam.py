@@ -117,7 +117,12 @@ class GigaAM:
         # Existing local directories force offline resolution. No Hub account,
         # torch import, code downloads or network calls during preparation/inference.
         self.model = onnx_asr.load_model("gigaam-v3-e2e-rnnt", folder(root), **kwargs)
-        self.vad = onnx_asr.load_vad("silero", folder(root) / "vad", **kwargs)
+        # Silero steps through short recurrent frames. Its own pool would spin
+        # alongside the much larger RNN-T sessions on every utterance.
+        vad_options = rt.SessionOptions()
+        vad_options.intra_op_num_threads = vad_options.inter_op_num_threads = 1
+        self.vad = onnx_asr.load_vad("silero", folder(root) / "vad",
+                                     providers=kwargs["providers"], sess_options=vad_options)
 
     def transcribe(self, data, audio=None, environment="normal"):
         import numpy as np

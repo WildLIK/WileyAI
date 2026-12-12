@@ -4,7 +4,7 @@ import { Conversation, type Phase } from "../../src/voice/conversation.ts";
 import { createLocalVad } from "../../src/voice/vad.ts";
 import { VadFailure } from "../../src/voice/vad.ts";
 import { activated, inspectActivation } from "../../src/voice/activation.ts";
-import { VoiceTrace } from "../../src/voice/diagnostics.ts";
+import { VoiceTrace, turnMetrics } from "../../src/voice/diagnostics.ts";
 import { readFile } from "node:fs/promises";
 import { EndpointDetector } from "../../src/voice/endpoint.ts";
 
@@ -183,6 +183,10 @@ for (const scenario of scenarios) test("full synthetic PCM → WAV → raw STT �
     assert.equal(stt, 1, "each accepted speech segment reaches STT once");
     const names = session.events.map((event) => event.name);
     assert.ok(names.includes("utterance_finalized") && names.includes("stt_started"));
+    const turnId = session.events.find(event => event.name === "stt_started")?.requestId;
+    assert.ok(turnId);
+    for (const e of session.events.filter(e => e.name.startsWith("smart_turn_") || e.name === "utterance_finalized"))
+      assert.equal(e.requestId, turnId);
     if (mode.sttError) { assert.equal(errors.length, 1); assert.ok(names.includes("stt_failed")); }
     else if (mode.empty) { assert.ok(names.includes("stt_empty")); assert.equal(chats.length, 0); }
     else if (mode.rejected) { assert.equal(chats.length, 0); assert.ok(session.events.some((event) => event.name === "activation_rejected" && event.reason === "music_name_missing")); }
@@ -202,10 +206,33 @@ test("diagnostic event history is bounded and never stores a transcript or wavef
   assert.ok(!json.includes("private") && !json.includes('"text"') && !json.includes('"audio"'));
 });
 
+test("turn timings isolate clocks, other turns, malformed fields and missing observations", () => {
+  const trace = new VoiceTrace(), requestId = crypto.randomUUID();
+  trace.add("utterance_finalized", { requestId, endLagMs: 180 });
+  trace.add("tts_playing", { requestId: crypto.randomUUID() });
+  trace.add("tts_received", { requestId, firstPcmMs: 32 });
+  trace.add("core_timing", { requestId, core: { action_begin_ms: 5003, action_confirmed_ms: 5008,
+    model_first_ms: NaN, model_begin_ms: -1, text: "private" } as any });
+  trace.add("action_confirmed", { requestId: "private" });
+  const first = turnMetrics(trace.events, requestId);
+  assert.equal(first.actionMs, 5);
+  assert.equal(first.confirmedMs, undefined);
+  assert.equal(first.ttftMs, undefined);
+  assert.equal(first.playbackMs, undefined);
+  assert.equal(first.firstPcmServerMs, 32);
+  assert.ok(first.receivedMs! >= 180);
+  assert.doesNotMatch(JSON.stringify(trace.events), /private|model_first_ms|model_begin_ms/);
+  const observed = trace.add("tts_playing", { requestId });
+  assert.equal(turnMetrics(trace.events, requestId).playbackMs, observed.atMs - trace.events[0].atMs + 180);
+  assert.equal(turnMetrics(trace.events.slice(1), requestId).playbackMs, undefined);
+});
+
 test("segment reset completes WAV without aborting STT; two delayed recognitions return two replies", async () => {
   const capture = new Capture(); let count = 0; const replies: string[] = []; const signals: AbortSignal[] = [];
   let resolve: (value: string) => void = () => {};
+  const trace: ReturnType<VoiceTrace["add"]>[] = [];
   const session = new Conversation({ capture, cooldownMs: 0, prepare: async () => {}, onPhase: () => {}, onError: (error) => { throw error; },
+    onEvent: e => trace.push(e),
     createVad: async (scored) => ({ push(frame) { scored(frame, frame[0] ? .95 : .01); }, reset() {}, dispose() {} }),
     transcribe: async (_audio, signal) => { count++; signals.push(signal); return await new Promise((done) => { resolve = done; }); },
     activation: (text) => inspectActivation(text, "Уайли", true),
@@ -221,6 +248,12 @@ test("segment reset completes WAV without aborting STT; two delayed recognitions
       assert.equal(session.phase, "listening");
     }
     assert.deepEqual(replies, ["Уайли, привет 0", "Уайли, привет 1"]);
+    const ids = trace.filter(e => e.name === "speech_started").map(e => e.requestId);
+    assert.equal(new Set(ids).size, 2);
+    assert.ok(ids.every(Boolean));
+    for (const stage of ["utterance_finalized", "stt_started", "stt_completed", "activation_accepted", "response_started"]) {
+      assert.deepEqual(trace.filter(e => e.name === stage).map(e => e.requestId), ids, stage);
+    }
   } finally { await session.stop(); }
 });
 

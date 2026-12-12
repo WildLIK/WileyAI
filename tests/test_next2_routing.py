@@ -10,6 +10,63 @@ from core.model_routing import answer_model
 from tests.test_voice365_e2e import scene, chat, outcome
 
 
+def test_voice_media_journal_lifetime_is_bounded_even_on_failure(scene, monkeypatch):
+    from contextlib import contextmanager
+    from core.storage import Store
+
+    client, app, _, _ = scene
+    app.state.store.patch_settings({"intent_gate": False})
+    original = Store.voice_command_window
+    active, closed = [], []
+
+    @contextmanager
+    def observe(store):
+        with original(store) as connection:
+            assert not connection.in_transaction
+            active.append(connection)
+            try:
+                yield
+            finally:
+                assert not connection.in_transaction
+                closed.append(active.pop())
+
+    def execute(*args, **kwargs):
+        assert len(active) == 1
+        # A separate writer can commit, including from the executor's worker.
+        app.state.store.audit("test", "fixture", "ok", {})
+        return {"text": "Тест", "spoken": "Тест", "status": "confirmed"}
+
+    monkeypatch.setattr(Store, "voice_command_window", observe)
+    monkeypatch.setattr(app.state.media, "execute", execute)
+    assert outcome(chat(client, "Следующий трек"))["status"] == "confirmed"
+    assert not active and len(closed) == 1
+    with monkeypatch.context() as patch:
+        def fail(*args, **kwargs):
+            raise OSError("QA write failure")
+        patch.setattr(Store, "add_message", fail)
+        with pytest.raises(OSError, match="QA write failure"):
+            chat(client, "Следующий трек")
+    assert not active and len(closed) == 2
+    assert outcome(chat(client, "Следующий трек"))["status"] == "confirmed"
+    assert not active and len(closed) == 3
+
+
+@pytest.mark.parametrize("status", ["confirmed", "unconfirmed", "failed"])
+def test_voice_action_timing_requires_readback(scene, monkeypatch, status):
+    client, app, _, _ = scene
+    app.state.store.patch_settings({"intent_gate": False})
+    monkeypatch.setattr(app.state.media, "execute", lambda *a, **k: {
+        "status": status, "text": "Тест", "spoken": "Тест"})
+    events = chat(client, "Следующий трек")
+    assert outcome(events)["status"] == status
+    timing, = (e for e in events if e["type"] == "voice_timing")
+    assert timing["generator_offset_ms"] >= 0 and timing["action_begin_ms"] >= 0
+    assert ("action_confirmed_ms" in timing) == (status == "confirmed")
+    if status == "confirmed":
+        assert timing["action_confirmed_ms"] >= timing["action_begin_ms"]
+    assert "model_begin_ms" not in timing and "model_first_ms" not in timing
+
+
 def test_chat_tiers_and_disabled_setting(scene, monkeypatch):
     client, app, _, _ = scene
     store = app.state.store

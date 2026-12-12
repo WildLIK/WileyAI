@@ -20,7 +20,7 @@ export type SpeechFinalization = {
 
 export function rms(samples: Float32Array): number {
   let sum = 0;
-  for (const sample of samples) sum += sample * sample;
+  for (let i = 0; i < samples.length; ++i) sum += samples[i] * samples[i];
   return Math.sqrt(sum / Math.max(samples.length, 1));
 }
 
@@ -39,6 +39,7 @@ export class SpeechSegmenter {
   /** Recent frame levels (about 3 s), kept while speaking too: a minimum statistic of noise. */
   private levels: number[] = [];
   isSpeaking = false;
+  lastLevel = 0;
   lastEndPauseMs = 0;
   finalization: SpeechFinalization | null = null;
   get durationMs() { return this.duration; }
@@ -84,6 +85,7 @@ export class SpeechSegmenter {
     if (!samples.length) return null;
     const ms = (samples.length / this.sampleRate) * 1000;
     const level = rms(samples);
+    this.lastLevel = level;
     if (this.calibratedMs < this.options.noiseCalibrationMs) {
       this.calibratedMs += ms;
       this.calibration.push(level);
@@ -164,14 +166,20 @@ export class SpeechSegmenter {
   }
 }
 
-export function joinFrames(frames: Float32Array[]): Float32Array {
-  const result = new Float32Array(
-    frames.reduce((count, frame) => count + frame.length, 0),
-  );
+/** Owned copy of the requested sample interval, without a full-size intermediate. */
+export function joinFrames(frames: Float32Array[], start = 0, end?: number): Float32Array {
+  const size = frames.reduce((count, frame) => count + frame.length, 0);
+  const bound = (i: number) => i < 0 ? Math.max(size + i, 0) : Math.min(i, size);
+  let skip = bound(start);
+  const result = new Float32Array(Math.max(0, bound(end ?? size) - skip));
   let offset = 0;
   for (const frame of frames) {
-    result.set(frame, offset);
-    offset += frame.length;
+    if (offset >= result.length) break;
+    if (skip >= frame.length) { skip -= frame.length; continue; }
+    const take = Math.min(frame.length - skip, result.length - offset);
+    result.set(take === frame.length ? frame : frame.subarray(skip, skip + take), offset);
+    offset += take;
+    skip = 0;
   }
   return result;
 }
@@ -196,9 +204,9 @@ export function wav(samples: Float32Array, sampleRate: number): ArrayBuffer {
   view.setUint16(34, 16, true);
   text(36, "data");
   view.setUint32(40, samples.length * 2, true);
-  samples.forEach((sample, index) => {
-    const value = Math.max(-1, Math.min(1, sample));
+  for (let index = 0; index < samples.length; ++index) {
+    const value = Math.max(-1, Math.min(1, samples[index]));
     view.setInt16(44 + index * 2, value * (value < 0 ? 32768 : 32767), true);
-  });
+  }
   return buffer;
 }

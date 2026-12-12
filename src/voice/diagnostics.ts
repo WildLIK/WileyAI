@@ -6,12 +6,17 @@ export type VoiceEventName =
   | "stt_started" | "stt_completed" | "stt_empty" | "stt_failed" | "stt_rejected"
   | "activation_accepted" | "activation_rejected" | "request_dispatched" | "request_cancelled"
   | "request_failed" | "response_started" | "turn_recovered" | "session_stopped" | "tts_failed"
-  | "tts_requested" | "tts_playing";
+  | "core_timing" | "action_confirmed" | "turn_completed" | SpeechTimingStage;
+export type SpeechTimingStage = "tts_requested" | "tts_received" | "play_requested" | "tts_playing";
+// Server durations and offsets never share an epoch with performance.now().
+const coreKeys = ["interpretation_ms", "queue_ms", "generator_offset_ms", "action_begin_ms",
+  "action_confirmed_ms", "model_begin_ms", "model_first_ms", "llm_ms"] as const;
+export type CoreTiming = Partial<Record<typeof coreKeys[number], number>>;
 export type VoiceEventDetails = {
   reason?: string; engine?: string; profile?: string; role?: string;
   utterance?: number; durationMs?: number; voicedMs?: number; milliseconds?: number;
   characters?: number; queueFrames?: number; oldestMs?: number; required?: boolean;
-  requestId?: string;
+  requestId?: string; endLagMs?: number; firstPcmMs?: number; core?: CoreTiming;
 };
 export type VoiceEvent = VoiceEventDetails & { name: VoiceEventName; sequence: number; atMs: number };
 export type VoiceEventSink = (name: VoiceEventName, details?: VoiceEventDetails) => void;
@@ -22,12 +27,12 @@ export class VoiceTrace {
   private sequence = 0;
   get events() { return this.values.map((value) => ({ ...value })); }
   add(name: VoiceEventName, details: VoiceEventDetails = {}) {
-    const safe: Record<string, string | number | boolean> = {};
+    const safe: VoiceEventDetails = {};
     for (const key of ["reason", "engine", "profile", "role"] as const) {
       const value = details[key];
       if (typeof value === "string" && /^[a-z0-9_.-]{1,80}$/i.test(value)) safe[key] = value;
     }
-    for (const key of ["utterance", "durationMs", "voicedMs", "milliseconds", "characters", "queueFrames", "oldestMs"] as const) {
+    for (const key of ["utterance", "durationMs", "voicedMs", "milliseconds", "queueFrames", "oldestMs", "characters", "firstPcmMs", "endLagMs"] as const) {
       const value = details[key];
       if (typeof value === "number" && Number.isFinite(value) && value >= 0 && value < 1e9) safe[key] = Math.round(value * 100) / 100;
     }
@@ -35,15 +40,46 @@ export class VoiceTrace {
     if (typeof details.requestId === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(details.requestId)) {
       safe.requestId = details.requestId;
     }
-    const event: VoiceEvent = { ...safe, name, sequence: ++this.sequence, atMs: Math.round(performance.now() - this.began) };
+    if (name === "core_timing" && details.core) {
+      const core: CoreTiming = {};
+      for (const key of coreKeys) {
+        const n = details.core[key];
+        if (typeof n === "number" && Number.isFinite(n) && n >= 0 && n < 1e9) core[key] = n;
+      }
+      safe.core = Object.freeze(core);
+    }
+    const event: VoiceEvent = { ...safe, name, sequence: ++this.sequence, atMs: Math.round((performance.now() - this.began) * 1000) / 1000 };
     this.values.push(event); if (this.values.length > 80) this.values.shift();
     return { ...event };
   }
 }
 
+/** Last frame classified as speech → renderer observations. Never infer acoustic timestamps. */
+export function turnMetrics(events: VoiceEvent[], requestId: string) {
+  const turn = events.filter(e => e.requestId === requestId);
+  const at = (name: VoiceEventName) => turn.find(e => e.name === name);
+  const end = at("utterance_finalized");
+  const core = at("core_timing")?.core;
+  const sinceVoice = (name: VoiceEventName) => {
+    const observed = at(name);
+    if (!observed || !end || end.endLagMs === undefined || observed.atMs < end.atMs) return undefined;
+    return observed.atMs - end.atMs + end.endLagMs;
+  };
+  return {
+    endpointMs: end?.endLagMs, confirmedMs: sinceVoice("action_confirmed"),
+    playbackMs: sinceVoice("tts_playing"), receivedMs: sinceVoice("tts_received"),
+    firstPcmServerMs: at("tts_received")?.firstPcmMs,
+    actionMs: core?.action_confirmed_ms !== undefined && core.action_begin_ms !== undefined &&
+      core.action_confirmed_ms >= core.action_begin_ms ? core.action_confirmed_ms - core.action_begin_ms : undefined,
+    ttftMs: core?.model_first_ms !== undefined && core.model_begin_ms !== undefined &&
+      core.model_first_ms >= core.model_begin_ms ? core.model_first_ms - core.model_begin_ms : undefined,
+  };
+}
+
 export const eventLabels: Record<VoiceEventName, string> = {
   turn_recovered: "Ошибка реплики обработана; разговор продолжается", session_stopped: "Сеанс завершён", tts_failed: "Озвучка недоступна",
-  tts_requested: "Запрос синтеза отправлен", tts_playing: "Началось воспроизведение",
+  core_timing: "Получены метрики ядра", action_confirmed: "Получено подтверждение действия", turn_completed: "Ответ завершён",
+  tts_requested: "Запрос синтеза отправлен", tts_received: "Аудио получено", play_requested: "Вызвано воспроизведение", tts_playing: "Плеер сообщил о старте",
   vad_ready: "Silero готов", vad_initialization_failed: "VAD не подготовлен", vad_timeout: "Превышен дедлайн VAD", vad_fallback_rms: "Включён резервный RMS",
   speech_started: "Начало речи", pause_detected: "Обнаружена пауза", utterance_finalized: "Запись завершена", utterance_rejected: "Сегмент отклонён до STT",
   smart_turn_started: "Проверка Smart Turn", smart_turn_completed: "Результат Smart Turn", smart_turn_failed: "Ошибка Smart Turn", smart_turn_timeout: "Дедлайн Smart Turn", smart_turn_cancelled: "Проверка Smart Turn отменена",
@@ -52,6 +88,7 @@ export const eventLabels: Record<VoiceEventName, string> = {
   activation_accepted: "Обращение принято", activation_rejected: "Обращение отклонено", request_dispatched: "Запрос передан в чат", request_cancelled: "Запрос отменён", request_failed: "Ответ не получен", response_started: "Начало ответа",
 };
 export const reasonLabels: Record<string, string> = {
+  barge_in: "Ответ прерван новой репликой",
   turn_error: "Ошибка текущей реплики; повтор не отправлялся", capture_error: "Ошибка устройства захвата", preparation_failed: "Не удалось подготовить сеанс", tts_rate_limited: "Лимит озвучки; временно только текст", tts_error: "Ошибка озвучки; текст сохранён",
   duplicate_queued: "Повтор текущей реплики в очереди", queued_expired: "Отложенная реплика устарела",
   stt_repetitive_transcript: "Повторяющийся текст не соответствует длительности записи", stt_prompt_echo: "Распознавание повторило подсказку словаря",

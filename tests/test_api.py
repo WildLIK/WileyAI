@@ -20,6 +20,27 @@ def api(tmp_path, monkeypatch):
         yield client
 
 
+def test_speech_trace_only_exposes_first_pcm_for_an_opted_in_turn(api, monkeypatch):
+    async def render(self, text, voice, engine, request_id, **options):
+        if "phase" in options:
+            options["phase"]("first_pcm")
+        return b"RIFFaudio"
+
+    monkeypatch.setattr(Voice, "render", render)
+    sample = {"text": "Тест", "engine": "piper"}
+    header = "X-Wiley-First-PCM-Ms"
+    url = "/voice/synthesize"
+    traced = dict(sample, turn_id="c7d72105-6686-4950-9414-a1e6e9a1f638")
+    api.app.state.store.patch_settings({"voice_diagnostics": False})
+    assert header not in api.post(url, json=traced).raise_for_status().headers
+    api.app.state.store.patch_settings({"voice_diagnostics": True})
+    assert header not in api.post(url, json=sample).raise_for_status().headers
+    response = api.post(url, json=traced, headers={"Origin": "app://wileyai"}).raise_for_status()
+    assert float(response.headers[header]) >= 0
+    assert header in response.headers["Access-Control-Expose-Headers"]
+    assert api.post(url, json=dict(sample, turn_id="invalid")).status_code == 422
+
+
 def test_authentication_and_dns_rebinding(api):
     assert api.get("/health", headers={"Authorization": ""}).status_code == 401
     assert api.get("/health", headers={"Host": "attacker.example"}).status_code == 403

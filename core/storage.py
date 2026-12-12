@@ -121,6 +121,8 @@ class Store:
                 db.execute("ALTER TABLE actions ADD COLUMN details TEXT NOT NULL DEFAULT '{}'")
             # Plan history per space; the audit table only grows.
             db.execute("CREATE INDEX IF NOT EXISTS actions_plan_scope ON actions(json_extract(details,'$.scope_id'),created) WHERE kind='plan'")
+            # Reverse scan gives created DESC, rowid DESC even at equal timestamps.
+            db.execute("CREATE INDEX IF NOT EXISTS actions_recent ON actions(created)")
             initial = db.execute("SELECT id,project_id FROM conversations ORDER BY id=? DESC,updated DESC LIMIT 1", (LEGACY_CHAT,)).fetchone()
             self.conversation_id = initial["id"]
             self.scope_id = initial["project_id"] or ""
@@ -143,6 +145,15 @@ class Store:
             db.row_factory = sqlite3.Row
             with db:
                 yield db
+
+    @contextmanager
+    def voice_command_window(self):
+        # A connection opened but never used has not joined the WAL yet. Finish
+        # this read before yielding, so no snapshot or write lock spans the tool.
+        # Individual writes still commit on their own connections.
+        with self.db() as anchor:
+            anchor.execute("SELECT id FROM config WHERE id=1").fetchall()
+            yield anchor
 
     def settings(self) -> Settings:
         with self.db() as db:
@@ -180,6 +191,23 @@ class Store:
         # Windows can assign the same timestamp to consecutive messages. Preserve
         # insertion order for ties, including when choosing the last dialogue turn.
         return [dict(row) for row in reversed(rows)]
+
+    def recent_action_steps(self, request_id: str) -> list[dict]:
+        # Keep the original window (including traces) before filtering. Do not
+        # materialize or decode the previous turns' large command.trace payloads.
+        with self.db() as db:
+            rows = db.execute("""
+                SELECT kind, status, details FROM actions
+                WHERE rowid IN (SELECT rowid FROM actions ORDER BY created DESC, rowid DESC LIMIT 100)
+                  AND kind != 'command.trace'
+                ORDER BY created, rowid
+            """).fetchall()
+        steps = []
+        for row in rows:
+            details = json.loads(row["details"])
+            if details.get("request_id") == request_id:
+                steps.append({"phase": row["kind"], "status": row["status"], "details": details})
+        return steps
 
     def generation_history(self, limit: int) -> list[dict]:
         return self.list("messages", limit, for_generation=True)

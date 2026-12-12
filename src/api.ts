@@ -554,6 +554,7 @@ export async function audioRequest(
   cloud?: CloudOptions,
   conversion?: Pick<Settings, "openvoice_enabled" | "openvoice_voice">,
   setupPhase?: (phase: string) => void,
+  trace?: { turnId: string; firstPcm: (serverMs: number) => void },
 ): Promise<Blob> {
   const connection = readyConnection();
   signal.throwIfAborted();
@@ -593,6 +594,7 @@ export async function audioRequest(
         device,
         request_id,
         session_id,
+        turn_id: trace?.turnId,
         cloud,
         setup_probe: Boolean(setupPhase),
         ...conversion,
@@ -613,6 +615,8 @@ export async function audioRequest(
       );
     }
     const actualDevice = response.headers.get("X-Wiley-TTS-Device");
+    const pcm = response.headers.get("X-Wiley-First-PCM-Ms");
+    if (trace && pcm && !signal.aborted && /^\d+(?:\.\d+)?$/.test(pcm)) trace.firstPcm(Number(pcm));
     if (actualDevice === "cpu" || actualDevice === "cuda")
       onDevice?.(actualDevice);
     return await response.blob();
@@ -664,6 +668,10 @@ export async function stream(
     message?: Message;
     seconds?: number;
     interpretation_ms?: number;
+    queue_ms?: number;
+    generator_offset_ms?: number;
+    action_begin_ms?: number;
+    action_confirmed_ms?: number;
     stage?: "model" | "remote" | "generating" | "fallback" | "recovering" | "memorySearch" | "memoryConfirm";
     code?: string;
     retry_after?: number | null;
