@@ -129,6 +129,20 @@ def test_context_is_bounded_and_deduplicated_even_with_pinned_matches(tmp_path):
     assert len(json.dumps(payload, ensure_ascii=False)) <= 800
 
 
+def test_cached_memory_snapshot_cannot_survive_replacement_at_the_same_revision(tmp_path):
+    store = Store(tmp_path)
+    original = store.add_memory("Описание темы Quartz")
+    snapshot = store.memories("Quartz")
+    assert store.current_memories(snapshot)[0]["id"] == original["id"]
+    with store.db() as db:
+        db.execute("UPDATE memories SET content=?,category=? WHERE id=?",
+                   ("Восстановленное описание", "project", original["id"]))
+    assert store.memory_context("Quartz", ranked=snapshot) == []
+    fresh = store.memories()[0]
+    assert fresh["revision"] == original["revision"]
+    assert store.current_memories([fresh])[0]["content"] == "Восстановленное описание"
+
+
 def test_legacy_memory_migration_preserves_data_and_is_repeatable(tmp_path):
     with sqlite3.connect(tmp_path / "wileyai.db") as db:
         db.execute("CREATE TABLE memories (id TEXT PRIMARY KEY,content TEXT NOT NULL,created TEXT NOT NULL)")

@@ -74,11 +74,16 @@ def search_expression(text: str) -> str:
     for token in tokens:
         if len(token) < 3 or token in STOP_WORDS or token.isdigit():
             continue
-        # Prefixes provide a small amount of Russian inflection tolerance.
-        prefix = "ответ" if token.startswith("отвеч") else token[:6] if re.fullmatch(r"[а-я]+", token) else token
-        if prefix not in terms:
-            terms.append(prefix)
-    return " OR ".join('"' + token + '"*' for token in terms[:12])
+        if re.fullmatch(r"[а-я]+", token):
+            # Russian prefixes tolerate declension. Latin names remain exact;
+            # otherwise e.g. a short product name matches unrelated brands.
+            prefix = "ответ" if token.startswith("отвеч") else token[:6]
+            expression = f'"{prefix}"*'
+        else:
+            expression = f'"{token}"'
+        if expression not in terms:
+            terms.append(expression)
+    return " OR ".join(terms[:12])
 
 
 def infer_category(text: str) -> str:

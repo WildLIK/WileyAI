@@ -94,7 +94,7 @@ final class MemoryRepository implements AutoCloseable {
             params.add(MemoryRetriever.matchExpression(keys));
         }else{
             sql+=" WHERE ("+String.join(" OR ",java.util.Collections.nCopies(keys.size(),"m.search_text LIKE ?"))+")";
-            for(String key:keys)params.add("% "+key+(key.length()==5?"%":" %"));
+            for(String key:keys)params.add("% "+key+(MemoryRetriever.prefixMatch(key)?"%":" %"));
         }
         sql+=" AND m.scope=?";
         params.add(scope);

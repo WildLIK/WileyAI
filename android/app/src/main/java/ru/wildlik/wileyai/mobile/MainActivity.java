@@ -1343,8 +1343,13 @@ public final class MainActivity extends Activity {
             return;
         }
         if (localMode) {
+            String calculation = LocalArithmetic.answer(value);
             localChats.submit(value,localChats.localSource(),preferenceTyped, id -> {
                 if (composer != null && composer.getText().toString().trim().equals(value)) composer.setText("");
+                if (calculation != null) {
+                    localReply(id, calculation);
+                    return;
+                }
                 PhoneCommands.Action action = StructuredActionAdapter.requiresPlan(value)?null:PhoneCommands.parse(value, true);
                 if (action != null) new PhoneActionEngine(this, message -> localReply(id, message), appCatalog, () -> resumed).execute(action,value);
                 else if (new ModelManager(this).selected()!=BrainProvider.Kind.LOCAL || (llmModels.active() != null && !llmModels.busy())) generateLocal(id);

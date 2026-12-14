@@ -102,7 +102,7 @@ def test_chat_tiers_and_disabled_setting(scene, monkeypatch):
     async def forbidden_classifier(*args, **kwargs):
         pytest.fail("A standalone fast question must not run the Intent Gate")
     monkeypatch.setattr(providers, "structured", forbidden_classifier)
-    simple = ask("Сколько будет два плюс два?")
+    simple = ask("Что такое инерция?")
     store.patch_settings({"intent_gate": False})
     complex_ = ask("Объясни, почему днём не видны звёзды, и предложи способ это проверить.")
     assert inference == ["fast:1b", "chosen:4b"] and catalog == ["chosen:4b"]
@@ -112,12 +112,14 @@ def test_chat_tiers_and_disabled_setting(scene, monkeypatch):
     assert store.settings().model == "chosen:4b"
 
     store.patch_settings({"fast_model": ""})
-    assert ask("Что такое инерция?")["model_tier"] == "manual"
+    assert ask("Что такое диффузия?")["model_tier"] == "manual"
     assert inference[-1] == "chosen:4b" and len(catalog) == 1
 
 
 @pytest.mark.parametrize("catalog,reason", [
     ([], "fast_unavailable"),
+    (None, "fast_unavailable"),
+    ([{"id": "fast:1b", "size": "unknown"}, None, {}], "fast_unavailable"),
     ([{"id": "fast:1b", "size": 0}], "fast_unavailable"),
     ([{"id": "fast:1b", "size": 10, "remote": True}], "fast_unavailable"),
     ([{"id": "fast:1b", "size": 10}], "fast"),

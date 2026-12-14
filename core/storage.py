@@ -421,14 +421,20 @@ class Store:
 
     def current_memories(self, selected: list[dict]) -> list[dict]:
         """Recheck ranked results immediately before composing any prompt."""
-        wanted = {item["id"]: item["revision"] for item in selected[:16]}
+        wanted = {item["id"]: item for item in selected[:16]}
         if not wanted:
             return []
         with self.db() as db:
             rows = db.execute(f"SELECT m.* FROM json_each(?) j CROSS JOIN memories m ON m.id=j.value "
                               f"WHERE m.scope_id=? AND {memory.CURRENT}", (json.dumps(list(wanted)), self.scope_id))
-            admitted = [row for row in rows if row["revision"] == wanted[row["id"]]
-                        and not memory.contains_secret(row["content"]) and not memory.contains_secret(row["entity"] or "")]
+            admitted = []
+            for row in rows:
+                snapshot = wanted[row["id"]]
+                if (row["revision"] == snapshot["revision"]
+                        and all(field not in snapshot or row[field] == snapshot[field] for field in ("content", "category"))
+                        and not memory.contains_secret(row["content"])
+                        and not memory.contains_secret(row["entity"] or "")):
+                    admitted.append(row)
             valid = {row["id"]: _visible_memory(row) for row in filter_project_conflicts(db, self.scope_id, admitted)}
         return [valid[item_id] for item_id in wanted if item_id in valid]
 

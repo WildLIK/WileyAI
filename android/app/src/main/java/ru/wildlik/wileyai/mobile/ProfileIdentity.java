@@ -14,7 +14,7 @@ final class ProfileIdentity {
         return null;
     }
     static String context(String name,String address){
-        return "\nИмя ассистента — Уайли. Имя пользователя "+(name.isBlank()?"не задано":"указано отдельно в профиле")+
+        return "\nИмя пользователя "+(name.isBlank()?"не задано":"указано отдельно в профиле")+
             ". Предпочтительное обращение "+(address.isBlank()?"не задано":"может отличаться от имени пользователя")+". Не придумывай данные пользователя.";
     }
     private ProfileIdentity(){}

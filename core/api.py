@@ -2819,6 +2819,12 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
                     async for update in local_response(action_response.ActionResponse("media", "no_pending", "", reply, reply)):
                         yield update
                     return
+                if not answer and not action_turn and not full_document and not body.document_ids and not body.web_search:
+                    from . import local_arithmetic
+                    answer = local_arithmetic.answer(text) or ""
+                    if answer:
+                        trace["route"].update(intent="calculation", tool="local_arithmetic", fallback_reason="")
+                        yield event("delta", text=answer)
                 if not answer and not current.llm_enabled:
                     answer = "Модель для общения выключена. Системные команды доступны. Модель можно подключить в настройках интеллекта."
                     yield event("delta", text=answer)

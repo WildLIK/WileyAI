@@ -35,7 +35,10 @@ def source_label(settings):
 
 
 def installed_local(catalog, model):
-    return any(item["id"] == model and item["size"] > 0 and not item.get("remote") for item in catalog)
+    return isinstance(catalog, list) and any(
+        isinstance(item, dict) and item.get("id") == model and type(item.get("size")) is int
+        and item["size"] > 0 and not item.get("remote") for item in catalog
+    )
 
 
 class AnswerRecovery:

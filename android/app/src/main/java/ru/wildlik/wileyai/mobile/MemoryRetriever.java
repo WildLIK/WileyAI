@@ -43,13 +43,17 @@ final class MemoryRetriever {
     }
 
     static List<String> searchKeys(String request){
-        return terms(request).stream().map(term->term.substring(0,Math.min(5,term.length())))
+        return terms(request).stream().map(term -> prefixMatch(term) ? term.substring(0, 5) : term)
             .distinct().limit(12).collect(java.util.stream.Collectors.toList());
+    }
+
+    static boolean prefixMatch(String term) {
+        return term.length() >= 5 && RUSSIAN.matcher(term).matches();
     }
 
     static String matchExpression(List<String> terms){
         List<String> tokens=new ArrayList<>();
-        for(String term:terms)tokens.add("\""+term+(term.length()==5?"*":"")+"\"");
+        for(String term:terms)tokens.add("\""+term+(prefixMatch(term)?"*":"")+"\"");
         return String.join(" OR ",tokens);
     }
 
@@ -62,7 +66,10 @@ final class MemoryRetriever {
             Set<String> tokens=terms(entry.text());int overlap=0;
             for(String term:query){
                 boolean match=tokens.contains(term);
-                if(!match&&term.length()>=5)for(String token:tokens)if(token.length()>=5&&token.substring(0,5).equals(term.substring(0,5))){match=true;break;}
+                if (!match && prefixMatch(term)) {
+                    String prefix = term.substring(0, 5);
+                    match = tokens.stream().anyMatch(token -> prefixMatch(token) && token.startsWith(prefix));
+                }
                 if(match)overlap++;
             }
             if(overlap>0)scored.add(new Scored(entry,overlap*10+(entry.important()?2:0),index));

@@ -786,7 +786,9 @@ public final class HandsFreeService extends Service {
             if (!valid(ticket)) return; chat = id; dispatch(text,ticket,context);
         }, error -> {
             if (!valid(ticket)) return; chat = "";
-            if ((!StructuredActionAdapter.requiresPlan(text)&&PhoneCommands.parse(text,true) != null) || ConversationMode.parse(text) != 0)
+            if (LocalArithmetic.answer(text) != null
+                    || (!StructuredActionAdapter.requiresPlan(text) && PhoneCommands.parse(text, true) != null)
+                    || ConversationMode.parse(text) != 0)
                 dispatch(text,ticket,Collections.emptyList());
             else respond(error,ticket,false);
         });
@@ -854,7 +856,14 @@ public final class HandsFreeService extends Service {
         speak(prompt+". Подтвердите: да или отмена.",ticket,()->listen(ticket));
     }
     private void dispatch(String text,int ticket,List<LocalChatRepository.Message> context) {
-            if (!valid(ticket)) return; PhoneCommands.Action action = StructuredActionAdapter.requiresPlan(text)?null:PhoneCommands.parse(text, true);
+            if (!valid(ticket)) return;
+            String calculation = LocalArithmetic.answer(text);
+            if (calculation != null) {
+                markLocalRoute();
+                respond(calculation, ticket);
+                return;
+            }
+            PhoneCommands.Action action = StructuredActionAdapter.requiresPlan(text)?null:PhoneCommands.parse(text, true);
             int mode=ConversationMode.parse(text);
             if(mode!=0||action!=null)markLocalRoute();
             if(mode==ConversationMode.START){conversation=true;respond("Давай поговорим. Скажи, что тебя интересует. Чтобы закончить, скажи «закончили».",ticket);return;}
