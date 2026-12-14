@@ -1040,11 +1040,15 @@ public final class MainActivity extends Activity {
     }
     private void shareDiagnostic(String report) {
         background(()->{try {
-            java.io.File file=new java.io.File(getCacheDir(),"wileyai-diagnostic-share.txt");
-            try(java.io.OutputStream out=new java.io.FileOutputStream(file,false)){out.write(report.getBytes(java.nio.charset.StandardCharsets.UTF_8));}
-            Uri uri=new Uri.Builder().scheme("content").authority(getPackageName()+".diagnostics").appendPath("log.txt").build();
+            var cache=getCacheDir().toPath();
+            String name=DiagnosticExportCache.LOG;
+            String id=DiagnosticExportCache.create(cache,name,file->java.nio.file.Files.write(
+                    file,report.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            Uri uri=new Uri.Builder().scheme("content").authority(getPackageName()+".diagnostics").appendPath(id).appendPath(name).build();
             Intent send=new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_STREAM,uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            send.setClipData(android.content.ClipData.newRawUri("WileyAI log",uri));onUi(()->{try{startActivity(Intent.createChooser(send,"Поделиться журналом"));}catch(Exception e){error("Не удалось открыть меню отправки.");}});
+            send.setClipData(android.content.ClipData.newRawUri("WileyAI log",uri));
+            onUi(()->{try{startActivity(Intent.createChooser(send,"Поделиться журналом"));}
+                catch(Exception e){DiagnosticExportCache.remove(cache,id,name);error("Не удалось открыть меню отправки.");}});
         } catch(Exception e){onUi(()->error("Не удалось подготовить журнал."));}});
     }
     private void chooseTheme() {

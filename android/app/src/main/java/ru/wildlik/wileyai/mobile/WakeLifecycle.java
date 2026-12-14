@@ -4,6 +4,19 @@ import java.util.IdentityHashMap;
 
 /** Main-thread state of the passive wake service. The user preference is stored separately. */
 final class WakeLifecycle {
+    static final class InputHealth {
+        private long releasedAt;
+
+        void reset() { releasedAt = 0; }
+
+        boolean stalled(long now, long readyAt, boolean wasBusy) {
+            if (readyAt == 0) return false;
+            if (!wasBusy) return now - readyAt >= 5000;
+            if (releasedAt == 0) releasedAt = now;
+            return now - releasedAt >= 5000;
+        }
+    }
+
     enum State {
         OFF, NEED_ROLE, WAITING_BIND, NEED_MIC, NEED_MODEL, STARTING, LISTENING,
         MIC_BUSY, SESSION, RECOVERING, START_ERROR, ENGINE_ERROR

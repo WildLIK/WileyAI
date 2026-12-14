@@ -32,7 +32,7 @@ class ConversationLease {
     if (this.lease)
       throw new Error("Разговор уже включён. Сначала завершите текущий сеанс.");
     const id = randomUUID();
-    this.lease = { id, sender, phase: "preparing" };
+    this.lease = { id, sender, phase: "preparing", stopping: false };
     this.changed();
     return id;
   }
@@ -40,6 +40,7 @@ class ConversationLease {
     if (
       this.lease?.sender !== sender ||
       this.lease.id !== id ||
+      this.lease.stopping ||
       !phases.has(phase)
     )
       return;
@@ -55,10 +56,9 @@ class ConversationLease {
     if (this.lease?.sender === sender) this.release(sender, this.lease.id);
   }
   stop() {
-    const sender = this.lease?.sender;
-    this.lease = null;
-    this.changed();
-    return sender;
+    if (!this.lease || this.lease.stopping) return;
+    this.lease.stopping = true;
+    return this.lease.sender;
   }
 }
 module.exports = { ConversationLease };

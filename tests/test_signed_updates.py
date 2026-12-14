@@ -121,16 +121,62 @@ def test_interrupted_download_can_retry_and_keeps_separate_user_data(release, tm
             yield b"test"
             raise httpx.ReadError("connection dropped")
 
+    def resume(request):
+        assert request.headers["Range"] == "bytes=4-"
+        return httpx.Response(206, content=b"-only installer",
+                              headers={"Content-Range": "bytes 4-18/19"})
+
     async def example():
         await updater.check("1.2.9")
         updater.transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=Interrupted()))
         with pytest.raises(httpx.ReadError):
             await updater.download()
-        assert not updater.path.with_suffix(".part").exists()
-        updater.transport = httpx.MockTransport(transport)
-        await updater.download()
-        assert updater.installer().is_file()
+        assert not updater.path.exists()
+        # A new process must verify the manifest again before finding the partial.
+        restarted = updates.SignedUpdates(tmp_path, updater.key, transport=httpx.MockTransport(transport))
+        await restarted.check("1.2.9")
+        restarted.transport = httpx.MockTransport(resume)
+        await restarted.download()
+        assert restarted.installer().read_bytes() == b"test-only installer"
         assert user_file.read_bytes() == b"existing profile"
+
+    asyncio.run(example())
+
+
+@pytest.mark.parametrize("reply", ["ignored_range", "wrong_range", "corrupt_prefix", "cancelled"])
+def test_retry_never_publishes_an_unverified_partial(release, reply):
+    updater, _, _, _ = release
+    data = b"test-only installer"
+
+    class Cancelled(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield data[4:6]
+            raise asyncio.CancelledError
+
+    def resume(request):
+        assert request.headers.get("Range") == "bytes=4-"
+        if reply == "ignored_range":
+            return httpx.Response(200, content=data)
+        headers = {"Content-Range": "bytes 5-18/19" if reply == "wrong_range" else "bytes 4-18/19"}
+        if reply == "cancelled":
+            return httpx.Response(206, headers=headers, stream=Cancelled())
+        return httpx.Response(206, content=data[4:], headers=headers)
+
+    async def example():
+        offer = await updater.check("1.2.9")
+        updater.path.parent.mkdir()
+        part = updater.path.parent / f"WileyAI-Update-{offer['sha256']}.part"
+        part.write_bytes(b"bad!" if reply == "corrupt_prefix" else data[:4])
+        updater.transport = httpx.MockTransport(resume)
+        if reply == "ignored_range":
+            await updater.download()
+            assert updater.installer().read_bytes() == data
+        else:
+            with pytest.raises(asyncio.CancelledError if reply == "cancelled" else ValueError):
+                await updater.download()
+            assert not updater.path.exists()
+            assert not updater.ready
+        assert not part.exists()
 
     asyncio.run(example())
 
@@ -160,12 +206,33 @@ def test_signed_release_over_loopback_tls(release, tmp_path):
     server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server_tls.load_cert_chain(cert_path, key_path)
     client_tls = ssl.create_default_context(cafile=str(cert_path))
+    installer_requests = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             # The test transport maps only the network address to loopback. The
             # production updater still validates the original release host/path.
-            response = catalog(httpx.Request("GET", self.headers["X-Fixture-URL"], headers=dict(self.headers)))
+            original = self.headers["X-Fixture-URL"]
+            if original.endswith(".exe"):
+                range_header = self.headers.get("Range")
+                installer_requests.append(range_header)
+                if range_header is None:
+                    self.send_response(200)
+                    self.send_header("Content-Length", "19")
+                    self.end_headers()
+                    self.wfile.write(b"test")
+                    self.close_connection = True
+                    return
+                if range_header == "bytes=4-":
+                    self.send_response(206)
+                    self.send_header("Content-Range", "bytes 4-18/19")
+                    self.send_header("Content-Length", "15")
+                    self.end_headers()
+                    self.wfile.write(b"-only installer")
+                    return
+                self.send_error(416)
+                return
+            response = catalog(httpx.Request("GET", original, headers=dict(self.headers)))
             self.send_response(response.status_code)
             self.send_header("Content-Length", str(len(response.content)))
             self.end_headers()
@@ -179,18 +246,32 @@ def test_signed_release_over_loopback_tls(release, tmp_path):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
 
-        async def proxy(request):
-            async with httpx.AsyncClient(verify=client_tls, trust_env=False) as client:
-                return await client.get(f"https://localhost:{server.server_port}/release",
-                                        headers={"X-Fixture-URL": str(request.url)})
+        class LoopbackTLS(httpx.AsyncBaseTransport):
+            def __init__(self):
+                self.transport = httpx.AsyncHTTPTransport(verify=client_tls, trust_env=False)
 
-        updater.transport = httpx.MockTransport(proxy)
+            async def handle_async_request(self, request):
+                headers = {"X-Fixture-URL": str(request.url)}
+                if "Range" in request.headers:
+                    headers["Range"] = request.headers["Range"]
+                mapped = httpx.Request("GET", f"https://localhost:{server.server_port}/release", headers=headers)
+                return await self.transport.handle_async_request(mapped)
+
+            async def aclose(self):
+                await self.transport.aclose()
 
         async def scenario():
+            updater.transport = LoopbackTLS()
             await updater.check("1.2.9")
+            updater.transport = LoopbackTLS()
+            with pytest.raises(httpx.RemoteProtocolError):
+                await updater.download()
+            assert not updater.path.exists()
+            updater.transport = LoopbackTLS()
             await updater.download()
             assert updater.installer().read_bytes() == b"test-only installer"
-            assert len(requests) == 3
+            assert len(requests) == 2
+            assert installer_requests == [None, "bytes=4-"]
         try:
             asyncio.run(scenario())
         finally:

@@ -26,20 +26,35 @@ def test_wake_keeps_same_capture_until_consumer_closes(tmp_path):
             public static final int STATE_INITIALIZED=1,RECORDSTATE_RECORDING=3;public static int count=0;private int reads;private volatile boolean stopped;
             public AudioRecord(int a,int b,int c,int d,int e){count++;} public static int getMinBufferSize(int a,int b,int c){return 8192;}
             public int getState(){return 1;}public void startRecording(){}public int getRecordingState(){return 3;}
-            public int read(short[] b,int off,int n){if(reads<2){int base=reads++*2048;for(int i=0;i<2048;i++)b[i]=(short)(base+i);return 2048;}
+            public static int limit=2;
+            public int read(short[] b,int off,int n){if(reads<limit){int base=reads++*2048;for(int i=0;i<2048;i++)b[i]=(short)(base+i);return 2048;}
                 while(!stopped){try{Thread.sleep(5);}catch(Exception e){break;}}throw new IllegalStateException();}
             public void stop(){stopped=true;}public void release(){} }''',
-        'org/json/JSONObject.java': '''package org.json; public class JSONObject {public JSONObject(String s){} public JSONArray optJSONArray(String s){return new JSONArray();}
-          public String optString(String s){return "вайли";}public double optDouble(String s,double fallback){return s.equals("end")?0.03125:1.0;}}''',
+        'org/json/JSONObject.java': '''package org.json; public class JSONObject {
+          public static int block;
+           private final String result;
+           public JSONObject(String s){result=s;}
+           public JSONArray optJSONArray(String s){return block==38?null:new JSONArray();}
+           public String optString(String s){return result.equals("merged")?"время время":block==40?"не вайли":"вайли";}
+          public double optDouble(String s,double fallback){return s.equals("end")?(block==41?5.15125:0.03125):block==39?0.74:1.0;}}''',
         'org/json/JSONArray.java': 'package org.json; public class JSONArray {public int length(){return 1;}public JSONObject getJSONObject(int i){return new JSONObject("");}}',
         'org/vosk/LibVosk.java': 'package org.vosk; public class LibVosk { public static void setLogLevel(LogLevel l){} }',
         'org/vosk/LogLevel.java': 'package org.vosk; public enum LogLevel { WARNINGS }',
         'org/vosk/Model.java': 'package org.vosk; public class Model {}',
         'org/vosk/Recognizer.java': '''package org.vosk; public class Recognizer implements AutoCloseable {
-          private boolean command;
+           private boolean command;
+           private int commandBlocks;
           public Recognizer(Object m,int s,String g){} public Recognizer(Object m,int s){command=true;}
-          public void reset(){} public void setWords(boolean b){}public boolean acceptWaveForm(short[] b,int n){if(command && (n!=3||b[0]!=500||b[2]!=502))throw new AssertionError("command PCM");return true;}
-          public String getResult(){return "{}";} public String getFinalResult(){return "{}";} public String getPartialResult(){return "{}";} public void close(){} }''',
+          public void reset(){} public void setWords(boolean b){}public boolean acceptWaveForm(short[] b,int n){
+             if(command){
+               switch(++commandBlocks){
+                 case 1 -> {if(n!=3||b[0]!=500||b[1]!=501||b[2]!=502)throw new AssertionError("retained PCM");return false;}
+                 case 2 -> {if(n!=2||b[0]!=503||b[1]!=504)throw new AssertionError("continued PCM");return true;}
+                 default -> throw new AssertionError("read past final");
+               }
+             }
+            return android.media.AudioRecord.limit==2 || ++org.json.JSONObject.block>=38;}
+           public String getResult(){return command?"merged":"{}";} public String getFinalResult(){return "{}";} public String getPartialResult(){return "{}";} public void close(){} }''',
         'ru/wildlik/wileyai/mobile/WakeStubs.java': '''package ru.wildlik.wileyai.mobile; import java.nio.file.Path;
           class SpeechRuntime {static Lease acquire(Path p){return new Lease();}static class Lease implements AutoCloseable {Object model(){return new Object();}public void close(){}}}
           class WakeComparison {
@@ -101,10 +116,22 @@ def test_wake_keeps_same_capture_until_consumer_closes(tmp_path):
             static void end(long id){}
             static void voskAccepted(){accepted++;}
           }
-          class DiagnosticJournal {enum Event {WAKE_START,AUDIO_RECORD_COUNT,WAKE_READY,WAKE_FIRST_PCM,WAKE_AUDIO_RELEASE,WAKE_READ_SAMPLES,WAKE_DECODER_FINALS,WAKE_REJECTED_FINALS,WAKE_DETECTION_SAMPLE,WAKE_DETECTION_LAG_MS,PCM_BOUNDARY_SAMPLE,PCM_BUFFERED_SAMPLES,WAKE_STOP_REASON,WAKE_PREFIX_ENABLED,WAKE_PREFIX_RECOVERY_US,
-            TURN_MIC_SOURCE,TURN_AUDIO_EFFECTS,TURN_PCM_FIRST_MS,TURN_STT_FIRST_WORD_MS,TURN_PCM_BLOCKS,TURN_PCM_SAMPLES,TURN_CAPTURE_MS,TURN_RMS,TURN_BACKGROUND_RMS,TURN_STT_END_REASON,
-            PCM_DELIVERED_SAMPLES,PCM_ACCEPTED_SAMPLES,PCM_OVERFLOW_SAMPLES,PCM_DISCARDED_SAMPLES}}
-          class DiagnosticLog {static void event(DiagnosticJournal.Event e,long v){}
+          class DiagnosticLog {
+            static final long STAMP = 1700000000000L;
+            static final java.util.concurrent.ExecutorService io = java.util.concurrent.Executors
+                .newSingleThreadExecutor(r -> { Thread t = new Thread(r); t.setDaemon(true); return t; });
+            static DiagnosticJournal journal;
+            static void event(DiagnosticJournal.Event event,long value){
+              DiagnosticJournal target = journal;
+              if (target == null) return;
+              switch(event) {
+                case WAKE_READ_SAMPLES, WAKE_DECODER_FINALS, WAKE_REJECTED_FINALS, WAKE_FINAL_REJECTION, WAKE_STOP_REASON ->
+                  io.execute(() -> {
+                    try { target.append(STAMP, 1, event, value); }
+                    catch (java.io.IOException error) { throw new java.io.UncheckedIOException(error); }
+                  });
+              }
+            }
             static void lifecycle(DiagnosticJournal.Event e,int v){}}
           class AcousticDiagnostics {
             static AcousticDiagnostics active; int samples, candidates;
@@ -147,29 +174,73 @@ def test_wake_keeps_same_capture_until_consumer_closes(tmp_path):
             wake.pause(()->{});
             if(!quietIdle.await(5,TimeUnit.SECONDS)||fail.get()!=null||callbacks.get()!=0
                 ||comparison.samples!=4096||comparison.decisions!=2)throw new AssertionError("comparison activation isolation");
-            wake.close();if(android.media.AudioRecord.count!=4)throw new AssertionError("capture lifecycle");
             if(H2Shadow.samples!=3*2048 || H2Shadow.accepted!=3)throw new AssertionError("observer must not consume handoff tail");
             if(observer.samples!=4096||observer.candidates!=1)
               throw new AssertionError("acoustic tap must see the same capture and the handoff tail");
+            // Block 40 closes the 81,920-sample window. Its rejection belongs to
+            // that window. Block 41 must wake exactly once and keep its head.
+            WakeComparison.active=null;
+            android.media.AudioRecord.limit=42;
+            var logPath=Paths.get(args[0],"wake-events.txt");
+            DiagnosticLog.journal=new DiagnosticJournal(logPath);
+            CountDownLatch accepted=new CountDownLatch(1), released=new CountDownLatch(1);
+            wake.start(Paths.get("fake"),WakePhrase.SHORT,()->{},true,(event,pcm)->{
+              try {
+                if(org.json.JSONObject.block!=41 || callbacks.incrementAndGet()!=1)
+                  throw new AssertionError("false or duplicate activation");
+                short[] head=new short[1548];
+                if(pcm==null||pcm.read(head,1000)!=head.length)throw new AssertionError("missing head");
+                for(int i=0;i<head.length;i++)if(head[i]!=(short)(81920+500+i))throw new AssertionError("head mismatch");
+              }catch(Throwable t){fail.set(t);}finally{if(pcm!=null)pcm.close();accepted.countDown();}
+            },msg->fail.set(new AssertionError(msg)),()->released.countDown());
+            boolean finishedWake=accepted.await(5,TimeUnit.SECONDS)&&released.await(5,TimeUnit.SECONDS);
+            wake.close();
+            if(!finishedWake||fail.get()!=null)
+              throw new AssertionError("wake after rejection",fail.get());
+            // Read through a fresh journal on the same FIFO writer, as a diagnostic
+            // export queued after capture shutdown would do.
+            var logged=DiagnosticLog.io.submit(()->new DiagnosticJournal(logPath).read(DiagnosticLog.STAMP)
+                .stream().map(line->line.substring((DiagnosticLog.STAMP+"|1|").length()).replace('|','=')).toList())
+                .get(5,TimeUnit.SECONDS);
+            DiagnosticLog.io.shutdown();
+            DiagnosticLog.journal=null;
+            if(!logged.equals(java.util.List.of("WAKE_FINAL_REJECTION=1","WAKE_FINAL_REJECTION=2",
+              "WAKE_FINAL_REJECTION=3","WAKE_READ_SAMPLES=81920","WAKE_DECODER_FINALS=3","WAKE_REJECTED_FINALS=3",
+              "WAKE_READ_SAMPLES=2048","WAKE_DECODER_FINALS=1","WAKE_REJECTED_FINALS=0","WAKE_STOP_REASON=2")))
+              throw new AssertionError("wake accounting "+logged);
+            if(android.media.AudioRecord.count!=5)throw new AssertionError("capture lifecycle");
+            android.media.AudioRecord.limit=2;
+            org.json.JSONObject.block=0;
             PcmHandoff source=new PcmHandoff(8,16);
             source.append(new short[]{-1,500,501,502},4);
             source.activate(1);
+             // Contiguous continuation in the same capture. Only the decoder
+             // final ends this turn, and the next queued block is discarded.
+             source.append(new short[]{503,504},2);
+             source.append(new short[]{505,506},2);
             OfflineSpeechEngine engine=new OfflineSpeechEngine(new android.content.Context());
             CountDownLatch completed=new CountDownLatch(1);
             AtomicReference<String> output=new AtomicReference<>();
             AtomicInteger readyCalls=new AtomicInteger();
+             AtomicInteger results=new AtomicInteger();
+             AtomicLong endReason=new AtomicLong();
             engine.startFromPcm(Paths.get("fake"),new OfflineSpeechEngine.Listener(){
+               public void captureEvent(DiagnosticJournal.Event event,long value){
+                 if(event==DiagnosticJournal.Event.TURN_STT_END_REASON)endReason.set(value);
+               }
               public void ready(Runnable start){readyCalls.incrementAndGet();start.run();}
               public void state(String text){}
               public void partial(String text){}
-              public void result(String text){output.set(text);}
+               public void result(String text){output.set(text);results.incrementAndGet();}
               public void error(String text){fail.set(new AssertionError(text));}
               public void finished(){completed.countDown();}
             },15000,source);
-            if(!completed.await(5,TimeUnit.SECONDS)||fail.get()!=null||!"вайли".equals(output.get())
-                ||readyCalls.get()!=0||android.media.AudioRecord.count!=4||source.isActive()
-                ||source.stats().deliveredSamples()!=3)throw new AssertionError("Vosk must consume retained PCM exactly once without opening a microphone",fail.get());
+             boolean finishedStt=completed.await(5,TimeUnit.SECONDS);
             engine.close();
+             if(!finishedStt||fail.get()!=null||!"время время".equals(output.get())
+                 ||results.get()!=1||endReason.get()!=1||readyCalls.get()!=0||android.media.AudioRecord.count!=5||source.isActive()
+                 ||source.stats().deliveredSamples()!=5||source.stats().discardedSamples()!=2)
+               throw new AssertionError("One Vosk final must end one contiguous PCM turn",fail.get());
           }}''',
     }
     paths = []
@@ -179,10 +250,10 @@ def test_wake_keeps_same_capture_until_consumer_closes(tmp_path):
         path.write_text(code, encoding='utf8')
         paths.append(path)
     src = Path(__file__).resolve().parents[1] / 'android/app/src/main/java/ru/wildlik/wileyai/mobile'
-    paths += [src / x for x in ('PcmRingBuffer.java', 'PcmHandoff.java', 'VoiceTelemetry.java', 'WakePhrase.java', 'WakeActivation.java', 'WakeFinalPrefix.java', 'WakeEngine.java', 'OfflineSpeechEngine.java')]
+    paths += [src / x for x in ('PcmRingBuffer.java', 'PcmHandoff.java', 'VoiceTelemetry.java', 'WakePhrase.java', 'WakeActivation.java', 'WakeFinalPrefix.java', 'WakeEngine.java', 'OfflineSpeechEngine.java', 'DiagnosticJournal.java')]
     result = subprocess.run([javac, '-encoding', 'UTF-8', '-d', str(tmp_path), *map(str, paths)], capture_output=True, text=True, timeout=45)
     assert result.returncode == 0, result.stderr
-    result = subprocess.run([java, '-cp', str(tmp_path), 'ru.wildlik.wileyai.mobile.WakeHandoffProbe'], capture_output=True, text=True, timeout=15)
+    result = subprocess.run([java, '-cp', str(tmp_path), 'ru.wildlik.wileyai.mobile.WakeHandoffProbe', str(tmp_path)], capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stdout + result.stderr
 
 

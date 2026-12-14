@@ -135,8 +135,11 @@ class MemoryImport(BaseModel):
     apply_deletions: bool = False
 
 
-class RestoreBody(BaseModel):
+class BackupTicket(BaseModel):
     ticket: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
+class RestoreBody(BackupTicket):
     connections: bool = False
     aliases: bool = False
 
@@ -441,7 +444,7 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
         if length > limit:
             return JSONResponse(status_code=413, content={"detail": "Превышен максимальный размер запроса"})
         response = await call_next(request)
-        if request.url.path.startswith(("/documents", "/mail/","/telegram/","/contacts","/home-assistant/","/plans/","/weather/", "/provider-groups", "/window-text/")):
+        if request.url.path.startswith(("/documents", "/mail/","/telegram/","/contacts","/home-assistant/","/plans/","/weather/", "/provider-groups", "/window-text/", "/backups/")):
             response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -886,9 +889,16 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
 
     @app.post("/backups/preview")
     async def preview_backup(file: UploadFile = File(...)):
-        content = await file.read(BACKUP_MAX_BYTES + 1)
-        await file.close()
+        try:
+            content = await file.read(BACKUP_MAX_BYTES + 1)
+        finally:
+            await file.close()
         return await asyncio.to_thread(backups.preview, content)
+
+    @app.delete("/backups/preview")
+    def discard_backup(body: BackupTicket):
+        backups.discard(body.ticket)
+        return {"cancelled": True}
 
     @app.post("/backups/restore")
     async def restore_backup(body: RestoreBody):
@@ -2925,7 +2935,7 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
                         remote_identity = None
                         payload = []
                         prepared_identity = None
-                        history_ids = []
+                        history_sources = []
                         local_reserve = isinstance(source, LocalGroupFallback)
                         if local_reserve and not await memory_privacy.verified_local(source, root):
                             raise ProviderFailure("connection")
@@ -2989,7 +2999,7 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
                                     else:
                                         break
                                 history.insert(0, {"role": item["role"], "content": content})
-                                history_ids.append(item["id"])
+                                history_sources.append(item)
                                 used += len(content)
                             if brief:
                                 history.insert(0, {"role":"user","content":brief})
@@ -3004,7 +3014,7 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
                         if not local and not selected and (memory_context or remote_identity is not None):
                             from .private_generation import checked_output
                             check = remote_history.send_check(chat_store, prepared_identity or remote_identity,
-                                tuple(memory_context), history_ids)
+                                tuple(memory_context), tuple(history_sources))
                             output = checked_output(output, check)
                         async with aclosing(output):
                             async for update in output:

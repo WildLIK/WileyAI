@@ -47,7 +47,9 @@ final class ReleaseUpdates {
     static boolean enabled(Context context) { return preferences(context).getBoolean("automatic", true); }
     static boolean configured() { return !BuildConfig.UPDATE_PUBLIC_KEY.isEmpty(); }
     static State state() { return state; }
-    static File file(Context context) { return new File(context.getCacheDir(), "WileyAI-Update.apk"); }
+    static File file(Context context, String sha) {
+        return new File(context.getCacheDir(), "WileyAI-Verified-" + sha + ".apk");
+    }
     static synchronized void check(Context context, boolean manual) {
         long now = System.currentTimeMillis();
         var prefs = preferences(context);
@@ -159,6 +161,10 @@ final class ReleaseUpdates {
     }
 
     private static HttpsURLConnection connect(String address, boolean api, long deadline) throws IOException {
+        return connect(address, api, deadline, 0);
+    }
+
+    private static HttpsURLConnection connect(String address, boolean api, long deadline, long offset) throws IOException {
         URL url = new URL(address);
         for (int attempt = 0; attempt < 5; attempt++) {
             if (SystemClock.elapsedRealtime() >= deadline) throw new IOException("deadline");
@@ -174,8 +180,9 @@ final class ReleaseUpdates {
                 connection.setInstanceFollowRedirects(false);
                 connection.setRequestProperty("User-Agent", "WileyAI-Updater");
                 connection.setRequestProperty("Accept-Encoding", "identity");
+                if (offset > 0) connection.setRequestProperty("Range", "bytes=" + offset + "-");
                 int code = connection.getResponseCode();
-                if (code == 200) { accepted = true; return connection; }
+                if (code == 200 || (offset > 0 && code == 206)) { accepted = true; return connection; }
                 String location = connection.getHeaderField("Location");
                 if (api || location == null || !(code == 301 || code == 302 || code == 303 || code == 307 || code == 308)) {
                     throw new IOException("http");
@@ -204,44 +211,73 @@ final class ReleaseUpdates {
     static synchronized void download(Context context, Offer expected, IntConsumer progress) throws Exception {
         State current = state;
         if (expected == null || !expected.equals(current.offer())) throw new IllegalArgumentException("Повторите проверку обновлений.");
-        File file = file(context);
+        File file = file(context, expected.sha());
         if (verified(context, file, expected)) {
             state = new State(expected, true, "", current.checkedAt());
             return;
         }
         state = new State(expected, false, "", current.checkedAt());
-        File part = new File(context.getCacheDir(), "WileyAI-Update-partial.apk");
-        Files.deleteIfExists(part.toPath());
-        if (part.getParentFile().getUsableSpace() < expected.size() + 16L * 1024 * 1024) {
-            throw new IllegalArgumentException("Недостаточно свободного места для загрузки.");
+        File directory = context.getCacheDir();
+        File legacy = new File(directory, "WileyAI-Update.apk");
+        if (verified(context, legacy, expected)) {
+            Files.move(legacy.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            state = new State(expected, true, "", current.checkedAt());
+            return;
         }
+        File part = new File(directory, "WileyAI-Update-" + expected.sha() + ".part");
+        Files.deleteIfExists(new File(directory, "WileyAI-Update-partial.apk").toPath());
+        File[] stale = directory.listFiles((dir, name) -> name.matches("WileyAI-Update-[0-9a-f]{64}\\.part"));
+        if (stale != null) {
+            for (File old : stale) if (!old.equals(part)) Files.deleteIfExists(old.toPath());
+        }
+        long offset = part.length();
+        if (offset >= expected.size()) {
+            Files.delete(part.toPath());
+            offset = 0;
+        }
+        boolean keepPartial = false;
         long deadline = SystemClock.elapsedRealtime() + 30 * 60_000L;
-        var connection = connect(expected.url(), false, deadline);
+        HttpsURLConnection connection = null;
         try {
-            try (var input = connection.getInputStream(); var output = Files.newOutputStream(part.toPath())) {
-                byte[] buffer = new byte[65536];
-                long total = 0;
-                int count, lastPercent = -1;
-                while ((count = input.read(buffer)) != -1) {
-                    total += count;
-                    if (total > expected.size() || SystemClock.elapsedRealtime() >= deadline) throw new IOException("download limit");
-                    output.write(buffer, 0, count);
-                    int percent = (int) (100 * total / expected.size());
-                    if (percent != lastPercent) { progress.accept(percent); lastPercent = percent; }
-                }
+            try {
+                connection = connect(expected.url(), false, deadline, offset);
+            } catch (java.net.SocketException | java.net.SocketTimeoutException | java.net.UnknownHostException error) {
+                throw new UpdateAssetDownload.InterruptedTransfer(error);
+            }
+            long start = UpdateAssetDownload.responseOffset(connection.getResponseCode(),
+                    connection.getHeaderField("Content-Range"), connection.getContentEncoding(), offset, expected.size());
+            if (directory.getUsableSpace() < expected.size() - start + 16L * 1024 * 1024) {
+                throw new IllegalArgumentException("Недостаточно свободного места для загрузки.");
+            }
+            try (var input = connection.getInputStream()) {
+                UpdateAssetDownload.copy(input, part.toPath(), start, expected.size(),
+                        () -> SystemClock.elapsedRealtime() >= deadline, progress);
             }
             if (!verified(context, part, expected)) throw new IllegalArgumentException("APK повреждён или несовместим.");
             Files.move(part.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             state = new State(expected, true, "", current.checkedAt());
+            // Removing another release can make its old URI unavailable, never point it at this file.
+            File[] oldFiles = directory.listFiles((dir, name) ->
+                    name.matches("WileyAI-Verified-[0-9a-f]{64}\\.apk") || name.equals(legacy.getName()));
+            if (oldFiles != null) {
+                for (File old : oldFiles) {
+                    if (!old.equals(file)) {
+                        try { Files.deleteIfExists(old.toPath()); } catch (IOException ignored) { }
+                    }
+                }
+            }
+        } catch (UpdateAssetDownload.InterruptedTransfer error) {
+            keepPartial = part.length() > 0 && part.length() < expected.size();
+            throw error;
         } finally {
-            connection.disconnect();
-            Files.deleteIfExists(part.toPath());
+            if (connection != null) connection.disconnect();
+            if (!keepPartial) Files.deleteIfExists(part.toPath());
         }
     }
 
     static synchronized boolean prepareInstall(Context context, Offer offer) throws Exception {
         if (offer == null || !offer.equals(state.offer())) return false;
-        boolean valid = verified(context, file(context), offer);
+        boolean valid = verified(context, file(context, offer.sha()), offer);
         if (!valid) state = new State(offer, false, "", state.checkedAt());
         return valid;
     }

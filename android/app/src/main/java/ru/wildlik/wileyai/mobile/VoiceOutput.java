@@ -62,7 +62,9 @@ final class VoiceOutput implements AutoCloseable {
         if(!audioAvailable("CALL"))return;
         int focus;
         try {
-            request = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            // Ask the current player to pause for the utterance. MAY_DUCK lets
+            // Android lower its volume without notifying either player.
+            request = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                     .setAudioAttributes(SPEECH)
                     .setWillPauseWhenDucked(true)
                     .setOnAudioFocusChangeListener(this::focusChanged, main).build();
@@ -77,7 +79,7 @@ final class VoiceOutput implements AutoCloseable {
         }
         lease.granted();
         try {
-            int[] routes = AudioRouteManager.topology(context);
+            int[] routes = AudioRouteManager.outputTopology(context);
             tailMillis = AudioRouteManager.hasBluetoothOutput(audio) ? 650 : 400;
             watcher = new AudioRouteManager.Watch(context, () -> checkRoute(routes));
         } catch (RuntimeException unavailable) {
@@ -103,7 +105,7 @@ final class VoiceOutput implements AutoCloseable {
         String changed;
         try {
             changed=AudioRouteManager.othersNeedMic(context)?"CALL"
-                :Arrays.equals(routes,AudioRouteManager.topology(context))?null:"ROUTE_CHANGED";
+                :Arrays.equals(routes,AudioRouteManager.outputTopology(context))?null:"ROUTE_CHANGED";
         } catch(RuntimeException unavailable) { changed="ROUTE_UNAVAILABLE"; }
         if(changed!=null)interrupt(changed);
     }

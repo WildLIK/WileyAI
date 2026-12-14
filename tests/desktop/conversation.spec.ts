@@ -10,7 +10,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { wav } from "../../src/voice/speech";
 
-type AudioStats = { frames: number; peak: number; context: string };
+type AudioStats = { frames: number; peak: number; context: string; detachedAt?: number;
+  driftAt?: number; output?: "connected" | "detached"; disconnects?: number; captureGeneration?: number };
 const audioStats = (page: Page) =>
   page.evaluate(
     () => (window as unknown as { testAudioStats: AudioStats }).testAudioStats,
@@ -49,7 +50,7 @@ async function launch(dataDir?: string) {
     await fetch(c.url + "/settings", { method: "PUT", headers, body: JSON.stringify({ ...settings, conversation_vad: "rms" }) });
   });
   const instrument = () => {
-    const stats = { frames: 0, peak: 0, context: "" };
+    const stats: AudioStats = { frames: 0, peak: 0, context: "" };
     Object.assign(window, { testAudioStats: stats });
     const Worklet = window.AudioWorkletNode;
     window.AudioWorkletNode = class extends Worklet {
@@ -59,6 +60,33 @@ async function launch(dataDir?: string) {
         options?: AudioWorkletNodeOptions,
       ) {
         super(context, name, options);
+        if (name === "wiley-microphone" && "testSlowCaptureClock" in window) {
+          Object.assign(stats, { frames: 0, detachedAt: undefined, driftAt: undefined, output: undefined, disconnects: 0,
+            captureGeneration: (stats.captureGeneration ?? 0) + 1 });
+          // Change only the main-thread reading. The native graph and PCM
+          // stream keep running at their normal speed throughout detachment.
+          Object.defineProperty(context, "currentTime", { get: () => stats.frames * 0.0143 });
+          const connect = this.connect.bind(this);
+          this.connect = ((target: AudioNode) => {
+            const result = connect(target);
+            if (target === context.destination) stats.output = "connected";
+            return result;
+          }) as AudioNode["connect"];
+          const disconnect = this.disconnect.bind(this);
+          this.disconnect = ((target?: AudioNode) => {
+            if (!target) return disconnect();
+            if (target === context.destination) {
+              stats.driftAt = stats.frames;
+              if ("testRetainCaptureOutput" in window) return;
+            }
+            disconnect(target);
+            if (target === context.destination) {
+              stats.detachedAt = stats.frames;
+              stats.output = "detached";
+              stats.disconnects = (stats.disconnects ?? 0) + 1;
+            }
+          }) as AudioNode["disconnect"];
+        }
         context.addEventListener("statechange", () => {
           stats.context = context.state;
         });
@@ -338,9 +366,38 @@ test("conversation: stopping pending recognition prevents sending its late resul
   }
 });
 
+test("capture clock: native detachment differs from suppressing the disconnect", async () => {
+  const { app, page } = await launch();
+  try {
+    await page.route("**/voice/prepare", route => route.fulfill({ json: { ok: true } }));
+    await page.route("**/voice/transcribe", route => route.fulfill({ json: { text: "" } }));
+    await page.route("**/chat", route => route.abort());
+    for (const retain of [true, false]) {
+      await page.evaluate(retain => {
+        Object.assign(window, { testSlowCaptureClock: true });
+        if (retain) Object.assign(window, { testRetainCaptureOutput: true });
+        else Reflect.deleteProperty(window, "testRetainCaptureOutput");
+      }, retain);
+      await page.getByRole("button", { name: "Начать разговор", exact: true }).click();
+      await expect.poll(async () => (await audioStats(page)).captureGeneration).toBe(retain ? 1 : 2);
+      await expect.poll(async () => (await audioStats(page)).driftAt).toBeGreaterThanOrEqual(75);
+      await expect.poll(async () => {
+        const stats = await audioStats(page);
+        return stats.frames - (stats.driftAt ?? stats.frames);
+      }).toBeGreaterThan(25);
+      expect(await audioStats(page)).toMatchObject({
+        output: retain ? "connected" : "detached", disconnects: retain ? 0 : 1,
+      });
+      await page.getByRole("button", { name: "Завершить разговор", exact: true }).click();
+      await micStopped(page, retain ? 1 : 2);
+    }
+  } finally { await app.close(); }
+});
+
 test("conversation 3.5: sequential mode ignores repeated microphone phrases during a slow task", async () => {
   const { app, page } = await launch(); let first: Route | undefined, stt = 0, turns = 0;
   try {
+    await page.evaluate(() => { Object.assign(window, { testSlowCaptureClock: true }); });
     await page.route("**/voice/prepare", (route) => route.fulfill({ json: { ok: true } }));
     await page.route("**/voice/transcribe", (route) => { stt++; return route.fulfill({ json: { text: "Расскажи о Луне" } }); });
     await page.route("**/chat", (route) => { turns++; first = route; });
@@ -350,6 +407,9 @@ test("conversation 3.5: sequential mode ignores repeated microphone phrases duri
     // The virtual input repeats at five seconds; wait for a complete second
     // utterance while the first response is deliberately withheld.
     await expect.poll(async () => (await audioStats(page)).frames, { timeout: 12000 }).toBeGreaterThan(450);
+    const stats = await audioStats(page);
+    expect(stats.detachedAt).toBeGreaterThanOrEqual(75);
+    expect(stats.frames - stats.detachedAt!).toBeGreaterThan(50);
     expect(stt).toBe(1); expect(turns).toBe(1);
     await page.getByRole("button", { name: "Завершить разговор", exact: true }).click();
     await first?.fulfill({ contentType: "text/event-stream", body: 'data: {"type":"delta","text":"Поздний ответ"}\n\n' }).catch(() => {});
@@ -548,6 +608,87 @@ test("conversation: missing voice component stops before acquiring the microphon
   } finally {
     await app.close();
   }
+});
+
+test("pending microphone open holds ownership until stop and a disconnected input can reopen", async () => {
+  const { app, page } = await launch();
+  try {
+    await page.route("**/voice/prepare", (route) => route.fulfill({ json: { ok: true } }));
+    await page.route("**/voice/transcribe", (route) => route.fulfill({ json: { text: "" } }));
+    await page.evaluate(() => {
+      const media = navigator.mediaDevices;
+      const original = media.getUserMedia.bind(media);
+      media.getUserMedia = async (constraints) => {
+        media.getUserMedia = original;
+        await new Promise<void>((open) => Object.assign(window, { openTestMic: open }));
+        return original(constraints);
+      };
+    });
+    const start = page.getByRole("button", { name: "Начать разговор", exact: true });
+    await start.click();
+    await expect.poll(() => page.evaluate(() => "openTestMic" in window)).toBe(true);
+    await page.evaluate(() => window.wiley.stopConversation());
+    await expect.poll(() => page.evaluate(async () => {
+      try {
+        const lease = await window.wiley.acquireConversation();
+        await window.wiley.releaseConversation(lease);
+        return false;
+      } catch {
+        return true;
+      }
+    })).toBe(true);
+    await page.evaluate(() => (window as unknown as { openTestMic(): void }).openTestMic());
+    await micStopped(page);
+    await expect.poll(() => page.evaluate(async () => (await window.wiley.conversationState()).active)).toBe(false);
+    await start.click();
+    await expect.poll(async () => (await audioStats(page)).frames).toBeGreaterThan(0);
+    await page.evaluate(() => {
+      const [, track] = (window as unknown as { testMicTracks: MediaStreamTrack[] }).testMicTracks;
+      track.stop();
+      track.dispatchEvent(new Event("ended"));
+    });
+    await expect(page.getByRole("alert")).toContainText("Микрофон отключён");
+    await micStopped(page, 2);
+    await start.click();
+    await expect.poll(() => page.evaluate(() =>
+      (window as unknown as { testMicTracks: MediaStreamTrack[] }).testMicTracks.map((track) => track.readyState),
+    )).toEqual(["ended", "ended", "live"]);
+    await page.evaluate(() => window.wiley.stopConversation());
+    await micStopped(page, 3);
+  } finally { await app.close(); }
+});
+
+test("manual microphone releases the track when MediaRecorder construction fails", async () => {
+  const { app, page } = await launch();
+  try {
+    await page.route("**/voice", route => route.fulfill({ json: {
+      available: true, installed_stt: ["small"], voices: [],
+    }}));
+    await page.reload();
+    await page.evaluate(() => {
+      const Recorder = window.MediaRecorder;
+      let failOnce = true;
+      window.MediaRecorder = class extends Recorder {
+        constructor(stream: MediaStream, options?: MediaRecorderOptions) {
+          if (failOnce) {
+            failOnce = false;
+            throw new DOMException("Test recorder construction failure", "NotSupportedError");
+          }
+          super(stream, options);
+        }
+      };
+    });
+    const record = page.getByRole("button", { name: "Записать голос", exact: true });
+    await record.click();
+    await expect(page.getByText("Test recorder construction failure", { exact: true })).toBeVisible();
+    await micStopped(page);
+    await record.click();
+    const stop = page.getByRole("button", { name: "Остановить запись", exact: true });
+    await expect(stop).toBeVisible();
+    await page.route("**/voice/transcribe", route => route.fulfill({ json: { text: "" } }));
+    await stop.click();
+    await micStopped(page, 2);
+  } finally { await app.close(); }
 });
 
 test("audio devices: selected mic in checks/manual/conversation, selected output for both engines, persistence", async () => {

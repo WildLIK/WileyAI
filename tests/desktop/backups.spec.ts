@@ -82,7 +82,7 @@ async function change(page: Page, mode: "seed" | "new" | "stale") {
   }, mode);
 }
 
-test("backups: native save/open, preview, stale guard, protective copy, all-window updates and persistence", async () => {
+test("backups: native save/open, preview, stale guard, protective copy, all-window updates and persistence", async ({}, testInfo) => {
   const data = await mkdtemp(join(tmpdir(), "wileyai-backups-"));
   const archive = join(data, "portable.wileyai.json");
   const launch = () =>
@@ -151,6 +151,15 @@ test("backups: native save/open, preview, stale guard, protective copy, all-wind
         .filter({ hasText: "Записи памяти" }),
     ).toHaveText("Записи памяти21");
     await expect(memory.locator(".memory-entry")).toHaveCount(2);
+    const discarding = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === "/backups/preview" &&
+      response.request().method() === "DELETE",
+    );
+    await page.getByRole("button", { name: "Отмена восстановления", exact: true }).click();
+    expect((await discarding).ok()).toBe(true);
+    await expect(page.locator(".backup-preview")).toHaveCount(0);
+    await choose.click();
+    await expect(page.locator(".backup-preview")).toBeVisible();
     await change(page, "stale");
     await page.getByLabel("Подтверждаю замену текущих данных копией").check();
     await page
@@ -176,7 +185,7 @@ test("backups: native save/open, preview, stale guard, protective copy, all-wind
       .getByLabel("Название", { exact: true })
       .fill("Несохранённый старый черновик");
     await page.screenshot({
-      path: "local/screenshots/backups-preview.png",
+      path: testInfo.outputPath("backups-preview.png"),
       fullPage: true,
     });
     await page.getByLabel("Подтверждаю замену текущих данных копией").check();

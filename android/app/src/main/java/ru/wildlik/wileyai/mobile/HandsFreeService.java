@@ -28,6 +28,7 @@ public final class HandsFreeService extends Service {
     private final WakeActivation.Gate wakeWindow=new WakeActivation.Gate();
     private long activeWake, quietUntil, recognitionEpoch;
     private long wakeGeneration, inputReadyAt, healthySince;
+    private final WakeLifecycle.InputHealth inputHealth = new WakeLifecycle.InputHealth();
     private String activeJournalEventId;
     private boolean firstWakeCommand;
     private final Runnable retryWake=this::resumeWake;
@@ -285,7 +286,7 @@ public final class HandsFreeService extends Service {
             DiagnosticLog.lifecycle(DiagnosticJournal.Event.HANDSFREE_FOREGROUND,launch==0?0:1);
             android.util.Log.i("WileyActivation", "foreground=true generation=" + ACTIVATION.generation());
             renewal.run();
-            routeTopology = AudioRouteManager.topology(this);
+            routeTopology = AudioRouteManager.inputTopology(this);
             audioWatch = new AudioRouteManager.Watch(this, this::handleAudioEnvironment);
             main.post(healthCheck);
         }
@@ -362,12 +363,12 @@ public final class HandsFreeService extends Service {
     }
     private void handleAudioEnvironment() {
         if (destroyed || stopping) return;
-        int[] routes = AudioRouteManager.topology(this);
+        int[] routes = AudioRouteManager.inputTopology(this);
         int actualInput = wake.inputDevice();
         boolean changed = !Arrays.equals(routes, routeTopology)
                 || (wakeInputDevice != 0 && actualInput != 0 && wakeInputDevice != actualInput);
         routeTopology = routes;
-        wakeInputDevice = actualInput;
+        if (actualInput != 0) wakeInputDevice = actualInput;
         String blocked = AudioRouteManager.othersNeedMic(this) ? "CALL"
                 : audio.isMicrophoneMute() ? "MIC_MUTED" : "";
         if (blocked.isEmpty() && !audioBlock.isEmpty()) {
@@ -376,7 +377,9 @@ public final class HandsFreeService extends Service {
             scheduleWake(400);
         }
         if (!blocked.isEmpty() && blocked.equals(audioBlock)) return;
-        if (blocked.isEmpty() && !changed) return;
+        // Independent command captures watch their own input. During route negotiation
+        // or playback there may be no AudioRecord, so only interrupt an active wake reader here.
+        if (blocked.isEmpty() && (!changed || (engaged && !wake.busy()))) return;
         audioBlock = blocked;
         String reason = blocked.isEmpty() ? "ROUTE_CHANGED" : blocked;
         android.util.Log.i("WileyAudio", "wake paused=" + reason + " owner=" + VoiceTelemetry.micOwner()
@@ -401,6 +404,7 @@ public final class HandsFreeService extends Service {
             return;
         }
         if (microphoneBusy()) {
+            inputHealth.reset();
             if (ACTIVATION.state() == WakeLifecycle.State.MIC_BUSY) return;
             if (engaged) finishRequest();
             healthySince = 0;
@@ -415,12 +419,14 @@ public final class HandsFreeService extends Service {
         long now = SystemClock.elapsedRealtime();
         if (wake.busy()) {
             if (wake.clientSilenced()) {
+                inputHealth.reset();
                 healthySince = 0;
                 if (ACTIVATION.state() != WakeLifecycle.State.MIC_BUSY) {
                     ACTIVATION.state(WakeLifecycle.State.MIC_BUSY);
                     update(activationLabel(WakeLifecycle.State.MIC_BUSY));
                 }
             } else if (VoiceTelemetry.wakeFramesRecent(now)) {
+                inputHealth.reset();
                 if (ACTIVATION.state() == WakeLifecycle.State.MIC_BUSY) ACTIVATION.state(WakeLifecycle.State.RECOVERING);
                 if (healthySince == 0) {
                     healthySince = now;
@@ -431,8 +437,7 @@ public final class HandsFreeService extends Service {
                 if (now - healthySince >= 10000) ACTIVATION.stable();
             } else {
                 healthySince = 0;
-                if (ACTIVATION.state() != WakeLifecycle.State.MIC_BUSY
-                        && inputReadyAt != 0 && now - inputReadyAt >= 5000) {
+                if (inputHealth.stalled(now, inputReadyAt, ACTIVATION.state() == WakeLifecycle.State.MIC_BUSY)) {
                     terminate(WakeLifecycle.State.ENGINE_ERROR, activationLabel(WakeLifecycle.State.ENGINE_ERROR), true);
                 }
             }
@@ -487,6 +492,8 @@ public final class HandsFreeService extends Service {
             update(activationLabel(start));
             long generation = ++wakeGeneration;
             inputReadyAt = healthySince = 0;
+            inputHealth.reset();
+            wakeInputDevice = 0;
             boolean recoverPrefix = settings.getBoolean(WakeFinalPrefix.PREFERENCE,false);
             wake.start(model, phrase, () -> {
                 if (wakeCallbackCurrent(generation)) {
@@ -561,15 +568,21 @@ public final class HandsFreeService extends Service {
         if (settings.getInt("asr_engine", 0) == 3 && GigaAmRuntime.get(this).prepare())
             LIVE.update(ticket, LiveBarState.Stage.PREPARING, "GigaAM");
         PcmHandoff captured=pendingWakeAudio;pendingWakeAudio=null;
-        if (dialogue || captured == null) bluetoothRouteOwned = AudioRouteManager.acquireBluetoothRoute(this);
         if(captured!=null && !dialogue && captured.isActive()) {
             listen(ticket,captured,decision);
         }
         else {
             if(captured!=null)captured.close();
-            wake.pause(() -> afterBluetoothRoute(ticket,SystemClock.elapsedRealtime()+1000,() -> {
-                if(dialogue)process("давай поговорим",ticket);else listen(ticket);
-            }));
+            wake.pause(() -> {
+                if (!valid(ticket) || microphoneBusy()) {
+                    if (valid(ticket)) finishRequest();
+                    return;
+                }
+                bluetoothRouteOwned = AudioRouteManager.acquireBluetoothRoute(this);
+                afterBluetoothRoute(ticket,SystemClock.elapsedRealtime()+1000,() -> {
+                    if(dialogue)process("давай поговорим",ticket);else listen(ticket);
+                });
+            });
         }
     }
     private void afterBluetoothRoute(int ticket,long deadline,Runnable start) {

@@ -100,8 +100,14 @@ export function AudioDevices({
       void refresh();
     };
     navigator.mediaDevices.addEventListener("devicechange", changed);
+    const offStop = window.wiley.onStop(() => {
+      stopMicrophone();
+      output.current?.abort();
+      onActivity?.(false);
+    });
     return () => {
       mounted.current = false;
+      offStop();
       navigator.mediaDevices.removeEventListener("devicechange", changed);
       stopMicrophone();
       output.current?.abort();

@@ -102,6 +102,17 @@ public final class WakeLifecycleProbe {
                 }
                 check(!VoiceTelemetry.wakeFramesRecent(101));
             }
+            case "resume-without-pcm" -> {
+                var input = new WakeLifecycle.InputHealth();
+                check(!input.stalled(20000, 0, true));
+                check(!input.stalled(20000, 1000, true));
+                check(!input.stalled(24999, 1000, true));
+                check(input.stalled(25000, 1000, true));
+                input.reset(); // Fresh PCM or another system interruption resets the recovery window.
+                check(!input.stalled(26000, 1000, true));
+                check(!input.stalled(5999, 1000, false));
+                check(input.stalled(6000, 1000, false));
+            }
             case "external-owner" -> {
                 Object oldOwner = new Object(), newOwner = new Object();
                 long oldLease = lifecycle.holdExternalAudio(oldOwner);

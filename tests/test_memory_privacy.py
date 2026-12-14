@@ -2,6 +2,7 @@ import base64
 import json
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from core import memory_privacy, providers
@@ -253,6 +254,33 @@ def test_same_https_account_reuses_only_proven_turns(tmp_path, monkeypatch):
 
     assert [len(turn) for turn in captured] == [2, 4, 2]
     assert all(MARKER not in json.dumps(turn, ensure_ascii=False) for turn in captured)
+
+
+def test_restored_or_changed_history_requires_new_provenance(tmp_path, monkeypatch):
+    database = Store(tmp_path)
+    settings = Settings(provider="compatible", base_url="https://fixture.invalid", model="fixture")
+    database.save_settings(settings)
+    monkeypatch.setattr(providers, "get_key", lambda _: "synthetic-account")
+    grants = memory_privacy.MemoryGrants(database)
+    history = memory_privacy.RemoteHistory(grants)
+    user = database.add_message("user", "Synthetic approved turn")
+    reply = database.add_message("assistant", "Synthetic response")
+    approved = [user, reply]
+    identity = history.identity(settings)
+    assert identity is not None
+    history.record(user, reply, identity)
+    assert history.select(approved, identity) == approved
+    assert memory_privacy.RemoteHistory(grants).select(approved, identity) == []
+
+    check = history.send_check(database, identity, (), approved)
+    check(settings)
+    # A restored snapshot can preserve logical IDs while changing their contents.
+    with database.db() as db:
+        db.execute("UPDATE messages SET content=? WHERE id=?", (MARKER, user["id"]))
+    restored = database.generation_history(8)
+    assert history.select(restored, identity) == []
+    with pytest.raises(ValueError, match="История"):
+        check(settings)
 
 
 def test_paired_pc_history_and_titles_never_include_existing_local_turns(tmp_path, monkeypatch):

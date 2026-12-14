@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { BackupPreview } from "./api";
+import { request, type BackupPreview } from "./api";
 import { ProcessStatus } from "./ProcessStatus";
 
 const labels: [string, string][] = [
@@ -49,12 +49,26 @@ export function BackupPanel({
   }
   async function choose() {
     setWorking(true);
-    setPreview(null);
     setConfirmed(false);
     setConnections(false);
     setAliases(false);
     try {
+      if (preview) await request("/backups/preview", "DELETE", { ticket: preview.ticket });
+      setPreview(null);
       setPreview(await window.wiley.previewBackup());
+    } catch (error) {
+      onError(error);
+    } finally {
+      setWorking(false);
+    }
+  }
+  async function cancelPreview() {
+    if (!preview) return;
+    setWorking(true);
+    setConfirmed(false);
+    try {
+      await request("/backups/preview", "DELETE", { ticket: preview.ticket });
+      setPreview(null);
     } catch (error) {
       onError(error);
     } finally {
@@ -214,7 +228,7 @@ export function BackupPanel({
             <button
               className="subtle"
               disabled={working}
-              onClick={() => setPreview(null)}
+              onClick={() => void cancelPreview()}
             >
               Отмена восстановления
             </button>

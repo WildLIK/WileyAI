@@ -1,4 +1,5 @@
 import { microphoneConstraints, microphoneError } from "./devices.ts";
+import { watchCaptureClock } from "./capture-clock.ts";
 
 export interface Capture {
   sampleRate: number;
@@ -12,6 +13,7 @@ export interface Capture {
 export class Microphone implements Capture {
   sampleRate = 16000;
   private stream: MediaStream | null = null;
+  private pendingInput: Promise<MediaStream | null> | null = null;
   private context: AudioContext | null = null;
   private source: MediaStreamAudioSourceNode | null = null;
   private node: AudioWorkletNode | null = null;
@@ -58,12 +60,19 @@ export class Microphone implements Capture {
             },
           }
         : microphoneConstraints(this.deviceId, this.music);
-      const stream = await navigator.mediaDevices.getUserMedia(constraints);
-      if (generation !== this.generation) {
-        stream.getTracks().forEach((track) => track.stop());
-        return;
-      }
-      this.stream = stream;
+      const input = navigator.mediaDevices.getUserMedia(constraints).then((stream) => {
+        if (generation !== this.generation) {
+          stream.getTracks().forEach((track) => track.stop());
+          return null;
+        }
+        this.stream = stream;
+        return stream;
+      });
+      this.pendingInput = input;
+      const stream = await input.finally(() => {
+        if (this.pendingInput === input) this.pendingInput = null;
+      });
+      if (!stream || generation !== this.generation) return;
       stream.getAudioTracks().forEach((track) =>
         track.addEventListener(
           "ended",
@@ -89,8 +98,13 @@ export class Microphone implements Capture {
       this.node = node;
       const source = context.createMediaStreamSource(stream);
       this.source = source;
+      // If Chromium slowed its silent sink, keep the same input, processor
+      // and partial frame. An unconnected worklet is pulled automatically.
+      const checkClock = watchCaptureClock(context, () => node.disconnect(context.destination));
       node.port.onmessage = (event) => {
-        if (generation === this.generation) onFrame(event.data as Float32Array);
+        if (generation !== this.generation) return;
+        checkClock();
+        onFrame(event.data as Float32Array);
       };
       node.onprocessorerror = () =>
         onError(
@@ -117,6 +131,7 @@ export class Microphone implements Capture {
 
   async stop() {
     this.generation++;
+    const pendingInput = this.pendingInput;
     this.stream?.getTracks().forEach((track) => track.stop());
     this.stream = null;
     this.source?.disconnect();
@@ -132,6 +147,10 @@ export class Microphone implements Capture {
     }
     const context = this.context;
     this.context = null;
-    if (context && context.state !== "closed") await context.close();
+    try {
+      if (context && context.state !== "closed") await context.close();
+    } finally {
+      await pendingInput?.catch(() => {});
+    }
   }
 }

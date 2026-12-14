@@ -1073,6 +1073,10 @@ export function App() {
       offOffline();
       offRestored();
       channel.current?.close();
+      manualAbort.current?.abort();
+      manualGeneration.current++;
+      manualDiscard.current = true;
+      if (recorder.current?.state === "recording") recorder.current.stop();
       audioStream.current?.getTracks().forEach((track) => track.stop());
       const current = conversationRef.current;
       conversationRef.current = null;
@@ -1754,7 +1758,6 @@ export function App() {
         },
         onPhase: (phase) => {
           if (phase === "idle") {
-            void window.wiley.releaseConversation(lease);
             if (config.conversation_smart_turn) void request("/voice/endpoint/release", "POST").catch(() => {});
           }
           else void window.wiley.updateConversation(lease, phase);
@@ -1763,6 +1766,7 @@ export function App() {
           if (conversationRef.current?.session === session)
             conversationRef.current = null;
           releaseMic(owner);
+          void window.wiley.releaseConversation(lease).catch(() => {});
           fail(error);
         },
         onRecover: (error) => {
@@ -1873,16 +1877,25 @@ export function App() {
     if (micOwner.current) return;
     const owner = { kind: "recording" as const };
     micOwner.current = owner;
+    const generation = ++manualGeneration.current;
+    let lease: string | undefined;
+    const release = () => {
+      releaseMic(owner);
+      if (lease) void window.wiley.releaseConversation(lease).catch(() => {});
+      lease = undefined;
+    };
     let started = false;
     try {
-      started = await startRecording(owner);
+      lease = await window.wiley.acquireConversation();
+      if (generation === manualGeneration.current) {
+        started = await startRecording(generation, release);
+      }
     } finally {
-      if (!started) releaseMic(owner);
+      if (!started) release();
     }
   }
-  async function startRecording(owner: { kind: "recording" }) {
+  async function startRecording(generation: number, release: () => void) {
     stopAudio();
-    const generation = ++manualGeneration.current;
     setRecordingAudio(false);
     manualDiscard.current = false;
     const controller = new AbortController();
@@ -1922,9 +1935,21 @@ export function App() {
       media.getTracks().forEach((track) => track.stop());
       return false;
     }
+    let audio: MediaRecorder;
+    try {
+      audio = new MediaRecorder(media, { mimeType: "audio/webm" });
+    } catch (error) {
+      media.getTracks().forEach((track) => track.stop());
+      throw error;
+    }
     audioStream.current = media;
-    const audio = new MediaRecorder(media, { mimeType: "audio/webm" });
     recorder.current = audio;
+    const releaseInput = () => {
+      media.getTracks().forEach((track) => track.stop());
+      if (audioStream.current === media) audioStream.current = null;
+      if (recorder.current === audio) recorder.current = null;
+      release();
+    };
     const chunks: BlobPart[] = [];
     let hasAudio = false;
     audio.ondataavailable = (event) => {
@@ -1936,8 +1961,9 @@ export function App() {
       }
     };
     audio.onstop = () => {
-      media.getTracks().forEach((track) => track.stop());
-      releaseMic(owner);
+      const current = recorder.current === audio;
+      releaseInput();
+      if (!current) return;
       setRecording(false);
       setRecordingAudio(false);
       if (manualDiscard.current || generation !== manualGeneration.current)
@@ -1980,7 +2006,7 @@ export function App() {
     try {
       audio.start(250);
     } catch (error) {
-      media.getTracks().forEach((track) => track.stop());
+      releaseInput();
       throw error;
     }
     setRecording(true);
@@ -2672,8 +2698,7 @@ export function App() {
                         disabled={
                           busy ||
                           uploading ||
-                          conversation.active ||
-                          (!recording && chatLoading)
+                          (!recording && (conversation.active || chatLoading))
                         }
                         onClick={() => run(toggleRecording)}
                       >

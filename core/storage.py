@@ -212,13 +212,14 @@ class Store:
     def generation_history(self, limit: int) -> list[dict]:
         return self.list("messages", limit, for_generation=True)
 
-    def history_allowed(self, ids):
+    def history_allowed(self, messages):
+        expected = {item["id"]: (item["role"], item["content"]) for item in messages}
         with self.db() as db:
-            row = db.execute("""SELECT count(*) FROM messages m WHERE m.conversation_id=?
+            rows = db.execute("""SELECT m.id,m.role,m.content FROM messages m WHERE m.conversation_id=?
                 AND m.id IN (SELECT value FROM json_each(?))
                 AND NOT EXISTS (SELECT 1 FROM memory_suppressed_sources s WHERE s.id=m.id)""",
-                (self.conversation_id, json.dumps(ids))).fetchone()
-        return row[0] == len(ids)
+                (self.conversation_id, json.dumps(list(expected)))).fetchall()
+        return {row["id"]: (row["role"], row["content"]) for row in rows} == expected
 
     def add_message(self, role: str, content: str, memory_context: list[dict] | None = None, web_search: dict | None = None, document_context: list[dict] | None = None) -> dict:
         item = dict(id=uuid.uuid4().hex, role=role, content=content, created=now())

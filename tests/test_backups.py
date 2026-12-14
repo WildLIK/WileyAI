@@ -155,6 +155,21 @@ def test_expiry_and_new_preview_revoke_old_ticket(tmp_path, monkeypatch):
         manager.restore(second["ticket"])
 
 
+def test_cancelled_backup_preview_cannot_restore_or_discard_a_new_preview(tmp_path):
+    database = Store(tmp_path)
+    backups = Backups(database)
+    first = backups.preview(backups.export())["ticket"]
+    second = backups.preview(backups.export())["ticket"]
+    backups.discard(first)
+    assert backups.pending[0] == second
+    backups.discard(second)
+    backups.discard(second)
+    assert backups.pending is None
+    with pytest.raises(ValueError, match="устарел"):
+        backups.restore(second)
+    assert not (tmp_path / "backups").exists()
+
+
 def test_protective_copy_failure_preserves_database(tmp_path, monkeypatch):
     manager = Backups(content(tmp_path))
     before = state(manager)

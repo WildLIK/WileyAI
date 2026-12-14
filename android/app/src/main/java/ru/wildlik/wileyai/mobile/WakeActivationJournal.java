@@ -311,19 +311,20 @@ final class WakeActivationJournal {
 
     static boolean clearAll(Context context) {
         Path root = rootDir(context);
-        if (!Files.exists(root)) return true;
         boolean ok = true;
-        try (var walk = Files.walk(root)) {
-            List<Path> paths = walk.sorted(Comparator.reverseOrder()).collect(java.util.stream.Collectors.toList());
-            for (Path p : paths) {
-                if (!p.equals(root)) Files.deleteIfExists(p);
+        if (Files.exists(root)) {
+            try (var walk = Files.walk(root)) {
+                List<Path> paths = walk.sorted(Comparator.reverseOrder()).collect(java.util.stream.Collectors.toList());
+                for (Path p : paths) {
+                    if (!p.equals(root)) Files.deleteIfExists(p);
+                }
+            } catch (IOException e) {
+                ok = false;
             }
-        } catch (IOException e) {
-            ok = false;
         }
         try {
-            Files.deleteIfExists(context.getCacheDir().toPath().resolve("wileyai-wake-journal.zip"));
-        } catch (IOException ignored) {}
+            DiagnosticExportCache.prune(context.getCacheDir().toPath(), DiagnosticExportCache.WAKE);
+        } catch (IOException e) { ok = false; }
         return ok;
     }
 

@@ -18,6 +18,11 @@ test("late cleanup from an old session cannot release a newer session in the sam
   const leases = new ConversationLease();
   const old = leases.acquire(1);
   assert.equal(leases.stop(), 1);
+  assert.throws(() => leases.acquire(2));
+  assert.equal(leases.stop(), undefined);
+  leases.update(1, old, "speaking");
+  assert.equal(leases.state(1).phase, "preparing");
+  leases.release(1, old);
   const current = leases.acquire(1);
   leases.release(1, old);
   leases.update(1, old, "speaking");

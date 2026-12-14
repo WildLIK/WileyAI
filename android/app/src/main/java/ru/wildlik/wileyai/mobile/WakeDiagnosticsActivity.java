@@ -262,19 +262,30 @@ public final class WakeDiagnosticsActivity extends Activity {
                 .setNegativeButton("Отмена", null)
                 .setPositiveButton("Подготовить ZIP", (d, w) -> new Thread(() -> {
                     try {
-                        Path zipPath = getCacheDir().toPath().resolve("wileyai-wake-journal.zip");
-                        WakeActivationJournal.exportZip(this, zipPath);
+                        Path cache = getCacheDir().toPath();
+                        String name = DiagnosticExportCache.WAKE;
+                        String id = DiagnosticExportCache.create(cache, name,
+                                zip -> WakeActivationJournal.exportZip(this, zip));
                         Uri uri = new Uri.Builder()
                                 .scheme("content")
                                 .authority(getPackageName() + ".diagnostics")
-                                .appendPath("wake-journal.zip")
+                                .appendPath(id)
+                                .appendPath(name)
                                 .build();
                         Intent send = new Intent(Intent.ACTION_SEND)
                                 .setType("application/zip")
                                 .putExtra(Intent.EXTRA_STREAM, uri)
                                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                         send.setClipData(ClipData.newRawUri("WileyAI Wake Journal", uri));
-                        main.post(() -> startActivity(Intent.createChooser(send, "Поделиться журналом активаций (ZIP)")));
+                        main.post(() -> {
+                            try {
+                                if (isFinishing() || isDestroyed()) DiagnosticExportCache.remove(cache, id, name);
+                                else startActivity(Intent.createChooser(send, "Поделиться журналом активаций (ZIP)"));
+                            } catch (RuntimeException error) {
+                                DiagnosticExportCache.remove(cache, id, name);
+                                Toast.makeText(this, "Не удалось открыть меню отправки.", Toast.LENGTH_SHORT).show();
+                            }
+                        });
                     } catch (Exception e) {
                         main.post(() -> Toast.makeText(this, "Ошибка экспорта ZIP: " + e.getMessage(), Toast.LENGTH_SHORT).show());
                     }

@@ -26,6 +26,8 @@ public final class VoiceFocusProbe {
         VoiceOutput.request(context, "TEST", () -> events.add("PLAY"), events::add);
         Handler.flush();
         denied.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS);
+        if (audio.focusMode != AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            throw new AssertionError("Assistant response must request transient focus without automatic ducking");
         check(events.equals(List.of("FOCUS_DENIED", "PLAY")));
         check(VoiceTelemetry.playbackPending());
         var granted = audio.listener;
@@ -62,7 +64,13 @@ public final class VoiceFocusProbe {
         HandsFreeService.release.run();
         HandsFreeService.release.run();
         check(audio.focusRequests==before+1 && events.size()==7);
+        int beforeCancel = audio.abandons;
+        var cancelled = audio.listener;
         doubleCallback.close();
+        doubleCallback.close();
+        cancelled.onAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN);
+        check(audio.abandons == beforeCancel + 1 && events.size() == 7);
+        check(!VoiceTelemetry.playbackPending() && VoiceTelemetry.captureDelay(SystemClock.elapsedRealtime()) == 650);
 
         int releases=audio.abandons;
         HandsFreeService.deferWakeRelease=false;

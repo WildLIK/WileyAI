@@ -90,6 +90,13 @@ class RemoteHistory:
     def identity(self, settings):
         return self.credential_identity(settings) if settings.provider == "compatible" else None
 
+    def message_fingerprint(self, message):
+        value = json.dumps([message["id"], message["role"], message["content"]], ensure_ascii=False)
+        return hmac.digest(self.marker, value.encode("utf-8"), hashlib.sha256)
+
+    def turn_identity(self, user, reply, identity):
+        return (identity, self.message_fingerprint(user), self.message_fingerprint(reply))
+
     def send_check(self, scoped, identity, memories, messages):
         """Bind the final outbound bytes to the grant and credential used to prepare them."""
         def verify(source, bearer=None):
@@ -111,14 +118,14 @@ class RemoteHistory:
         first = len(prior)
         while first >= 2:
             user, reply = prior[first - 2:first]
-            if self.turns.get(reply["id"]) != (user["id"], identity):
+            if self.turns.get(reply["id"]) != self.turn_identity(user, reply, identity):
                 break
             first -= 2
         return prior[first:]
 
     def record(self, user, reply, identity):
         if identity is not None and not contains_secret(reply["content"]):
-            self.turns[reply["id"]] = (user["id"], identity)
+            self.turns[reply["id"]] = self.turn_identity(user, reply, identity)
             if len(self.turns) > 1024:
                 self.turns.popitem(last=False)
 

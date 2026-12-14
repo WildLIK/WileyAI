@@ -45,6 +45,28 @@ def metrics(rows):
     return {key: stats(row.get(key) for row in rows) for key in sorted(set().union(*rows))}
 
 
+def turn_metrics(row):
+    return {k: v for k, v in row.items() if k.endswith("_ms") or k in
+            {"rss", "threads", "chunks", "handles", "work", "pages", "yields", "available"}}
+
+
+def piper_pairs(rows):
+    """Keep unconditional totals in turns. Split complete cold pairs by R08 decision."""
+    pairs = defaultdict(dict)
+    for row in rows:
+        if row["mode"] in ("demand", "prefetch"):
+            pairs[row["vad"], row["i"]][row["mode"]] = row
+    result = {}
+    for decision, name in ((True, "loaded"), (False, "skipped")):
+        matched = [pair for pair in pairs.values() if "demand" in pair
+                   and pair.get("prefetch", {}).get("prepared") is decision
+                   and not any(r.get("error") for r in pair.values())]
+        if matched:
+            result[name] = {mode: metrics([turn_metrics(pair[mode]) for pair in matched])
+                            for mode in ("demand", "prefetch")}
+    return result
+
+
 def server_intervals(timing):
     """Generator offsets and the pre-generator interval are both measured by the core."""
     out = {}
@@ -91,6 +113,8 @@ def resources(points):
 def session(data):
     groups = defaultdict(list)
     broken = []
+    cadence = data.get("cadence", [])
+    numeric = [{k: v for k, v in (point or {}).items() if type(v) in (float, int)} for point in cadence]
     for i, turn in enumerate(data["turns"]):
         events = {}
         for event in turn["row"]:
@@ -114,10 +138,12 @@ def session(data):
                                 ("player_ms", "play_requested", "tts_playing")):
             if start in events and end in events:
                 row[key] = events[end]["atMs"] - events[start]["atMs"]
+        if i < len(numeric):
+            row.update(numeric[i])
         groups[turn.get("phase", "pilot")].append(row)
-    cadence = data.get("cadence", [])
     return dict(attempts=data["count"], finished=len(data["turns"]), invalid=broken,
-                cadence=metrics([v for v in cadence[1:] if v]),
+                cadence=metrics(numeric[1:]),
+                slow_submissions=sum(v.get("toSubmit", 0) > 650 for v in numeric[1:]),
                 blocked=data["blocked"], error=data["error"], sent=data["sent"],
                 phases={k: metrics(v) for k, v in groups.items()})
 
@@ -147,14 +173,20 @@ def report(directory):
                 key: stats(row[key]) for key in ("wall_ms", "cpu_ms")}
     if (directory / "session.json").exists():
         result["session"] = session(json.loads((directory / "session.json").read_text()))
-    for name in ("http", "local", "resources", "idle", "visible", "hidden", "resumed", "turns"):
+    for name in ("http", "local", "resources", "idle", "visible", "hidden", "resumed", "turns", "sql"):
         path = directory / (name + ".jsonl")
         if not path.exists():
             continue
         rows = [json.loads(line) for line in path.read_text().splitlines()]
         if not rows:
             continue
-        if name in {"turns", "local", "http"}:
+        if name == "sql":
+            groups = defaultdict(list)
+            for entry in rows:
+                groups[entry["role"]].append({k: v for k, v in entry.items() if k.endswith("_ms") or k == "acquiring"})
+            result[name] = {k: metrics(group) for k, group in groups.items()}
+            result["sql_failures"] = sum(bool(r.get("failed")) or "rollback_ms" in r for r in rows)
+        elif name in {"turns", "local", "http"}:
             groups, issues = defaultdict(list), defaultdict(list)
             for row in rows:
                 key = f'{row["mode"]}-{row["vad"]}' if name == "turns" else row["kind"]
@@ -162,12 +194,15 @@ def report(directory):
                     key = "cold-" + key
                 if row.get("error"):
                     issues[key].append(row["error"])
-                numeric = {k: v for k, v in row.items() if k.endswith("_ms") or k in
-                           {"rss", "threads", "chunks", "handles", "work"}}
+                numeric = turn_metrics(row)
                 numeric.update(row.get("timing", {}))
                 numeric.update(server_intervals(row.get("timing", {})))
                 groups[key].append(numeric)
             result[name] = {k: dict(attempts=len(g), errors=issues[k], **metrics(g)) for k, g in groups.items()}
+            if name == "turns":
+                result["prefetch_completed"] = sum(r.get("prepared") is True for r in rows)
+                if any(r["mode"] == "prefetch" for r in rows):
+                    result["piper_pairs"] = piper_pairs(rows)
             if name == "local":
                 result["resources"] = resources([r["resources"] for r in rows])
         else:

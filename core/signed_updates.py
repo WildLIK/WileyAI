@@ -80,14 +80,15 @@ class SignedUpdates:
 
     @staticmethod
     @asynccontextmanager
-    async def response(client, url, *, api=False):
+    async def response(client, url, *, api=False, offset=0):
         url = httpx.URL(url)
         hosts = {"api.github.com"} if api else HOSTS
         for _ in range(5):
             if (url.scheme != "https" or url.host not in hosts or url.port not in {443, None}
                     or url.username or url.password):
                 raise ValueError("Недопустимый адрес загрузки выпуска.")
-            async with client.stream("GET", url) as response:
+            headers = {"Range": f"bytes={offset}-"} if offset else {}
+            async with client.stream("GET", url, headers=headers) as response:
                 if response.status_code in (301, 302, 303, 307, 308) and not api:
                     url = url.join(response.headers.get("location", ""))
                     continue
@@ -142,13 +143,16 @@ class SignedUpdates:
             self.ready = ready and self.offer == previous
             return self.offer
 
+    @staticmethod
+    def checksum(path):
+        with path.open("rb") as data:
+            return hashlib.file_digest(data, "sha256").hexdigest()
+
     def installer(self):
         self.ready = False
         if not self.offer or not self.path.is_file() or self.path.stat().st_size != self.offer["size"]:
             raise ValueError("Скачайте проверенный установщик.")
-        with self.path.open("rb") as data:
-            valid = hashlib.file_digest(data, "sha256").hexdigest() == self.offer["sha256"]
-        if not valid:
+        if self.checksum(self.path) != self.offer["sha256"]:
             raise ValueError("Контрольная сумма установщика изменилась.")
         self.ready = True
         return self.path
@@ -163,27 +167,56 @@ class SignedUpdates:
             return
         if not self.offer:
             raise ValueError("Сначала проверьте наличие обновления.")
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        part = self.path.with_suffix(".part")
-        part.unlink(missing_ok=True)
-        if shutil.disk_usage(self.path.parent).free < self.offer["size"] + 16 * 1024**2:
-            raise ValueError("Недостаточно места для загрузки обновления.")
+        expected = self.offer
+        size = expected["size"]
+        cache = self.path.parent
+        cache.mkdir(parents=True, exist_ok=True)
+        part = cache / f"WileyAI-Update-{expected['sha256']}.part"
+        self.path.with_suffix(".part").unlink(missing_ok=True)
+        for stale in cache.glob("WileyAI-Update-*.part"):
+            if stale != part and re.fullmatch(r"WileyAI-Update-[0-9a-f]{64}\.part", stale.name):
+                stale.unlink(missing_ok=True)
+        offset = part.stat().st_size if part.is_file() else 0
+        if offset >= size:
+            part.unlink()
+            offset = 0
+        keep_partial = False
         try:
-            digest = hashlib.sha256()
-            total = 0
-            async with asyncio.timeout(1800), self.client() as client, self.response(client, self.offer["url"]) as response:
-                with part.open("xb") as file:
-                    async for block in response.aiter_bytes(128 * 1024):
+            async with asyncio.timeout(1800), self.client() as client, self.response(client, expected["url"], offset=offset) as response:
+                total = offset
+                if response.status_code == 200:
+                    total = 0
+                elif not (response.status_code == 206 and offset
+                          and response.headers.get("content-range") == f"bytes {offset}-{size - 1}/{size}"):
+                    raise ValueError("Сервер прислал неверный диапазон обновления.")
+                if response.headers.get("content-encoding", "identity").lower() != "identity":
+                    raise ValueError("Сервер изменил кодирование обновления.")
+                if shutil.disk_usage(cache).free < size - total + 16 * 1024**2:
+                    raise ValueError("Недостаточно места для загрузки обновления.")
+                with part.open("ab" if total else "wb") as file:
+                    async for block in response.aiter_bytes():
                         total += len(block)
-                        if total > self.offer["size"]:
+                        if total > size:
                             raise ValueError("Загрузка превышает подписанный размер.")
-                        digest.update(block)
                         file.write(block)
                         if progress:
-                            progress(total, self.offer["size"])
-            if total != self.offer["size"] or digest.hexdigest() != self.offer["sha256"]:
+                            progress(total, size)
+            if total != size:
+                raise ValueError("Установщик повреждён или загрузка прервана.")
+            hashing = asyncio.create_task(asyncio.to_thread(self.checksum, part))
+            try:
+                digest = await asyncio.shield(hashing)
+            except asyncio.CancelledError:
+                # Close the file in the worker before removing it on Windows.
+                await asyncio.gather(hashing, return_exceptions=True)
+                raise
+            if digest != expected["sha256"]:
                 raise ValueError("Установщик повреждён или загрузка прервана.")
             part.replace(self.path)
             self.ready = True
+        except (httpx.TransportError, TimeoutError):
+            keep_partial = part.is_file() and 0 < part.stat().st_size < size
+            raise
         finally:
-            part.unlink(missing_ok=True)
+            if not keep_partial:
+                part.unlink(missing_ok=True)

@@ -259,6 +259,13 @@ final class WakeEngine {
         }
     }
 
+    private static void logVoskWindow(int samples, int finals, int rejected) {
+        if (samples == 0) return;
+        DiagnosticLog.event(DiagnosticJournal.Event.WAKE_READ_SAMPLES, samples);
+        DiagnosticLog.event(DiagnosticJournal.Event.WAKE_DECODER_FINALS, finals);
+        DiagnosticLog.event(DiagnosticJournal.Event.WAKE_REJECTED_FINALS, rejected);
+    }
+
     private void runVosk(int ticket, Path path, String phrase, Runnable listening, boolean continuous, boolean prefixEnabled,
                          BiConsumer<WakeActivation,PcmHandoff> detected, Consumer<String> error, Runnable idle) {
         boolean found = false, conversation = false, delivered = false; String failure = null;
@@ -289,17 +296,16 @@ final class WakeEngine {
                 String micRoute = AudioRouteManager.describeMicRoute(recorder);
                 WakeComparison previousComparison = null;
                 while (!cancelled) {
+                    // Attribute the closing block's decision to its own sample window.
+                    if (heartbeatSamples >= 80000) {
+                        logVoskWindow(heartbeatSamples, heartbeatFinals, heartbeatRejected);
+                        heartbeatSamples=heartbeatFinals=heartbeatRejected=0;
+                    }
                     int n; try { n = recorder.read(buffer, 0, buffer.length); } catch (IllegalStateException stopped) { if (cancelled) break; throw stopped; }
                     if (n <= 0) { if (cancelled) break; throw new IllegalStateException(); }
                     capture.wakeFrames(SystemClock.elapsedRealtime());
                     if (framesRead == 0) DiagnosticLog.lifecycle(DiagnosticJournal.Event.WAKE_FIRST_PCM, n);
                     framesRead+=n; heartbeatSamples+=n;
-                    if (heartbeatSamples >= 80000) {
-                        DiagnosticLog.event(DiagnosticJournal.Event.WAKE_READ_SAMPLES,heartbeatSamples);
-                        DiagnosticLog.event(DiagnosticJournal.Event.WAKE_DECODER_FINALS,heartbeatFinals);
-                        DiagnosticLog.event(DiagnosticJournal.Event.WAKE_REJECTED_FINALS,heartbeatRejected);
-                        heartbeatSamples=heartbeatFinals=heartbeatRejected=0;
-                    }
                     WakeComparison comparison = WakeComparison.forBlock(phrase);
                     if (comparison != previousComparison) {
                         decoder.reset();
@@ -329,6 +335,7 @@ final class WakeEngine {
                     JSONObject result = new JSONObject(decoder.getResult()); JSONArray words = result.optJSONArray("result"); double confidence = 1;
                     if (words == null || words.length() < 1) {
                         heartbeatRejected++;
+                        DiagnosticLog.event(DiagnosticJournal.Event.WAKE_FINAL_REJECTION, 1);
                         if (observe) acousticCandidate(acoustic, captureId, null, grammar, phrase, result,
                                 "no_words", Double.NaN, framesRead, began);
                         continue;
@@ -400,9 +407,11 @@ final class WakeEngine {
                         break;
                     }
                     heartbeatRejected++;
+                    boolean invalidConfidence = !Double.isFinite(confidence)
+                            || confidence < WakePhrase.MIN_CONFIDENCE || confidence > 1;
+                    DiagnosticLog.event(DiagnosticJournal.Event.WAKE_FINAL_REJECTION, invalidConfidence ? 2 : 3);
                     if (observe) acousticCandidate(acoustic, captureId, null, grammar, phrase, result,
-                            !Double.isFinite(confidence) || confidence < WakePhrase.MIN_CONFIDENCE || confidence > 1
-                                    ? "confidence_outside_threshold" : "phrase_not_allowed", confidence, framesRead, began);
+                            invalidConfidence ? "confidence_outside_threshold" : "phrase_not_allowed", confidence, framesRead, began);
                 }
               }
             }
@@ -425,6 +434,7 @@ final class WakeEngine {
                 audio.release();
                 DiagnosticLog.lifecycle(DiagnosticJournal.Event.WAKE_AUDIO_RELEASE,0);
             }
+            logVoskWindow(heartbeatSamples, heartbeatFinals, heartbeatRejected);
             if(capture!=null){capture.close();DiagnosticLog.event(DiagnosticJournal.Event.AUDIO_RECORD_COUNT,VoiceTelemetry.snapshot().captureCount());}VoiceTelemetry.wakeStopped();DiagnosticLog.event(DiagnosticJournal.Event.WAKE_STOP_REASON,cancelled?1:found?2:stopReason);
             if(delivered)android.util.Log.i("WileyWake","handoff_capture_closed");
             WakeActivation event = candidate; boolean sent=delivered; String message = failure;

@@ -178,6 +178,7 @@ test("verified voice interruption cancels playback, discards queued speech and u
     cancelled = false;
   const session = new Conversation({
     capture,
+    cooldownMs: 0,
     prepare: async () => {},
     onPhase: () => {},
     onError: (error) => {
@@ -560,6 +561,38 @@ test("interrupt cancels the current reply but keeps the explicitly enabled conve
   assert.equal(session.phase, "listening");
   assert.equal(errors, 0);
   await session.stop();
+});
+
+test("the playback tail after a rejected cancellation cannot dispatch a second turn", async (t) => {
+  const capture = new FakeCapture();
+  let turns = 0;
+  const session = new Conversation({
+    capture,
+    prepare: async () => {},
+    onPhase: () => {},
+    onError: (error) => { throw error; },
+    cooldownMs: 65,
+    onTurn: async (_audio, signal, phase) => {
+      if (++turns !== 1) return;
+      phase("speaking");
+      await new Promise<void>((_resolve, reject) =>
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true }),
+      );
+    },
+  });
+  t.after(() => session.stop());
+  await session.start();
+  capture.utterance();
+  assert.equal(session.phase, "speaking");
+  session.interrupt();
+  await tick();
+  capture.utterance();
+  await new Promise(resolve => setTimeout(resolve, 85));
+  assert.equal(turns, 1, "tail became a user command");
+  capture.utterance();
+  await tick();
+  assert.equal(turns, 2, "fresh speech after the tail was not processed");
+  assert.equal(capture.starts, 1);
 });
 test("ASR/provider failure retains capture without automatically repeating a request", async () => {
   const capture = new FakeCapture();

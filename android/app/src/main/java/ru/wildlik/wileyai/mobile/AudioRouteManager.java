@@ -215,16 +215,24 @@ final class AudioRouteManager {
         }
     }
 
-    static int[] topology(Context context) {
+    static int[] inputTopology(Context context) {
+        return topology(context, AudioManager.GET_DEVICES_INPUTS);
+    }
+
+    static int[] outputTopology(Context context) {
+        return topology(context, AudioManager.GET_DEVICES_OUTPUTS);
+    }
+
+    private static int[] topology(Context context, int direction) {
         AudioManager audio = context.getSystemService(AudioManager.class);
         if (audio == null) return new int[0];
-        return Arrays.stream(audio.getDevices(AudioManager.GET_DEVICES_INPUTS | AudioManager.GET_DEVICES_OUTPUTS))
+        return Arrays.stream(audio.getDevices(direction))
                 .filter(device -> switch (device.getType()) {
                     case AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
                          AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADSET,
                          AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_USB_HEADSET -> true;
-                    case AudioDeviceInfo.TYPE_BUILTIN_MIC, AudioDeviceInfo.TYPE_USB_DEVICE,
-                         AudioDeviceInfo.TYPE_USB_ACCESSORY -> device.isSource();
+                     case AudioDeviceInfo.TYPE_BUILTIN_MIC, AudioDeviceInfo.TYPE_USB_DEVICE,
+                          AudioDeviceInfo.TYPE_USB_ACCESSORY -> true;
                     default -> false;
                 })
                 .mapToInt(AudioDeviceInfo::getId).sorted().toArray();
@@ -238,10 +246,11 @@ final class AudioRouteManager {
     }
 
     static Watch watchCapture(Context context, VoiceTelemetry.Capture lease, AudioRecord record, Runnable interrupt) {
-        int[] initial = topology(context);
+        int[] initial = inputTopology(context);
         int[] input = {0};
+        boolean[] interrupted = {false};
         return new Watch(context, () -> {
-            if (!lease.current()) return;
+            if (interrupted[0] || !lease.current()) return;
             int previous = input[0];
             int now = routedInput(record);
             if (now != 0) input[0] = now;
@@ -249,9 +258,10 @@ final class AudioRouteManager {
                 Log.i(TAG, "capture owner=" + VoiceTelemetry.micOwner() + " route=" + describeMicRoute(record));
             String reason = microphoneUnavailable(context) ? "SYSTEM_MIC_UNAVAILABLE"
                     : clientSilenced(record) ? "CLIENT_SILENCED"
-                    : !Arrays.equals(initial, topology(context)) || (previous != 0 && now != 0 && previous != now)
+                    : !Arrays.equals(initial, inputTopology(context)) || (previous != 0 && now != 0 && previous != now)
                         ? "ROUTE_CHANGED" : "";
             if (!reason.isEmpty()) {
+                interrupted[0] = true;
                 Log.i(TAG, "capture_interrupted owner=" + VoiceTelemetry.micOwner() + " reason=" + reason
                         + " route=" + describeMicRoute(record));
                 interrupt.run();
@@ -292,12 +302,18 @@ final class AudioRouteManager {
         for (AudioDeviceInfo dev : inputs) {
             int type = dev.getType();
             if (type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO && am.isBluetoothScoAvailableOffCall()) {
+                boolean requested = false;
                 try {
                     am.startBluetoothSco();
+                    requested = true;
                     am.setBluetoothScoOn(true);
                     Log.i(TAG, "startBluetoothSco");
                     return true;
                 } catch (RuntimeException error) {
+                    if (requested) {
+                        try { am.stopBluetoothSco(); }
+                        catch (RuntimeException ignored) { Log.i(TAG, "sco_request_rollback_failed"); }
+                    }
                     Log.w(TAG, "startBluetoothSco failed", error);
                 }
             }
@@ -324,10 +340,10 @@ final class AudioRouteManager {
         if (Build.VERSION.SDK_INT >= 31) {
             try { am.clearCommunicationDevice(); } catch (RuntimeException ignored) {}
         } else {
-            try {
-                if (am.isBluetoothScoOn()) am.setBluetoothScoOn(false);
-                am.stopBluetoothSco();
-            } catch (RuntimeException ignored) {}
+            try { if (am.isBluetoothScoOn()) am.setBluetoothScoOn(false); }
+            catch (RuntimeException ignored) {}
+            try { am.stopBluetoothSco(); }
+            catch (RuntimeException ignored) {}
         }
     }
 

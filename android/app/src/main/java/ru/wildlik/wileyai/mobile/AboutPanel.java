@@ -101,7 +101,9 @@ final class AboutPanel {
                             if (!ReleaseUpdates.prepareInstall(activity.getApplicationContext(), offer)) {
                                 throw new IllegalArgumentException("Проверка APK не пройдена. Повторите загрузку.");
                             }
-                            Uri uri = Uri.parse("content://" + activity.getPackageName() + ".updates/WileyAI-Update.apk");
+                            Uri uri = new Uri.Builder().scheme("content")
+                                    .authority(activity.getPackageName() + ".updates")
+                                    .appendPath(offer.sha()).appendPath("WileyAI-Update.apk").build();
                             Intent intent = new Intent(Intent.ACTION_VIEW).setDataAndType(uri, UpdateFileProvider.MIME)
                                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                             intent.setClipData(ClipData.newRawUri("Проверенный APK WileyAI", uri));

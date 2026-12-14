@@ -14,12 +14,13 @@ import java.io.FileNotFoundException;
 public final class DiagnosticShareProvider extends ContentProvider {
     @Override public boolean onCreate(){return true;}
     private File file(Uri uri) throws FileNotFoundException {
-        if (getContext() == null) throw new FileNotFoundException();
-        if ("/log.txt".equals(uri.getPath())) {
-            return new File(getContext().getCacheDir(), "wileyai-diagnostic-share.txt");
-        }
-        if ("/wake-journal.zip".equals(uri.getPath())) {
-            return new File(getContext().getCacheDir(), "wileyai-wake-journal.zip");
+        var segments = uri.getPathSegments();
+        var context = getContext();
+        if (context == null || segments.size() != 2) throw new FileNotFoundException();
+        try {
+            var value = DiagnosticExportCache.open(context.getCacheDir().toPath(), segments.get(0), segments.get(1));
+            if (value != null) return value.toFile();
+        } catch (java.io.IOException ignored) {
         }
         throw new FileNotFoundException();
     }
@@ -28,12 +29,12 @@ public final class DiagnosticShareProvider extends ContentProvider {
         return ParcelFileDescriptor.open(file(uri),ParcelFileDescriptor.MODE_READ_ONLY);
     }
     @Override public String getType(Uri uri){
-        return "/wake-journal.zip".equals(uri.getPath()) ? "application/zip" : "text/plain";
+        return DiagnosticExportCache.WAKE.equals(uri.getLastPathSegment()) ? "application/zip" : "text/plain";
     }
     @Override public Cursor query(Uri uri,String[] projection,String selection,String[] args,String sort){
         String[] cols=projection==null?new String[]{OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE}:projection;
         MatrixCursor result=new MatrixCursor(cols);Object[] row=new Object[cols.length];
-        String name = "/wake-journal.zip".equals(uri.getPath()) ? "WileyAI_WakeJournal.zip" : "WileyAI_Log.txt";
+        String name = DiagnosticExportCache.WAKE.equals(uri.getLastPathSegment()) ? "WileyAI_WakeJournal.zip" : "WileyAI_Log.txt";
         try{File f=file(uri);for(int i=0;i<cols.length;i++){if(OpenableColumns.DISPLAY_NAME.equals(cols[i]))row[i]=name;else if(OpenableColumns.SIZE.equals(cols[i]))row[i]=f.length();}result.addRow(row);}catch(FileNotFoundException ignored){}
         return result;
     }

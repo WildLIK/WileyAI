@@ -33,11 +33,11 @@ test("quits only after the actual installer PID is confirmed", async () => {
   const c = controller({ launch: () => confirmation });
   const pending = c.begin();
   await new Promise(setImmediate);
-  assert.deepEqual(c.calls, ["verify", "confirm"]);
+  assert.deepEqual(c.calls, ["verify", "confirm", "verify"]);
   await assert.rejects(c.begin(), /уже/);
   release(453);
   await pending;
-  assert.deepEqual(c.calls, ["verify", "confirm", "quit"]);
+  assert.deepEqual(c.calls, ["verify", "confirm", "verify", "quit"]);
 });
 
 test("confirmation cancellation leaves the app running and permits a retry", async () => {
@@ -47,7 +47,20 @@ test("confirmation cancellation leaves the app running and permits a retry", asy
   assert.deepEqual(c.calls, ["verify"]);
   confirmed = true;
   await c.begin();
-  assert.deepEqual(c.calls, ["verify", "verify", ["launch", digest], "quit"]);
+  assert.deepEqual(c.calls, ["verify", "verify", "verify", ["launch", digest], "quit"]);
+});
+
+test("a refreshed offer cannot inherit an open installer confirmation", async () => {
+  let current = digest, launched = false;
+  const c = controller({
+    verify: async () => current,
+    confirm: async () => { current = "b".repeat(64); return true; },
+    launch: async () => { launched = true; return 123; },
+  });
+  const result = await c.begin();
+  assert.match(result.error, /Обновление изменилось/);
+  assert.equal(launched, false);
+  assert.deepEqual(c.calls, []);
 });
 
 test("launch failure after confirmation leaves the app running and permits a retry", async () => {
@@ -60,7 +73,7 @@ test("launch failure after confirmation leaves the app running and permits a ret
   const failure = await c.begin();
   assert.match(failure.error, /запустить/);
   assert.equal(failure.manual, false);
-  assert.deepEqual(c.calls, ["verify", "confirm"]);
+  assert.deepEqual(c.calls, ["verify", "confirm", "verify"]);
   blocked = false;
   await c.begin();
   assert.equal(c.calls.at(-1), "quit");

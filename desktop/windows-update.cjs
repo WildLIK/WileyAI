@@ -123,6 +123,9 @@ function createInstallerHandoff({ available, verify, confirm, launch, quit }) {
       const digest = await verify();
       if (!(await confirm(owner))) return {};
       if (!available()) throw new Error("Установка отложена. Откройте WileyAI и повторите попытку.");
+      if (await verify() !== digest)
+        throw new InstallerLaunchError("Обновление изменилось. Проверьте выпуск и подтвердите установку заново.");
+      if (!available()) throw new Error("Установка отложена. Откройте WileyAI и повторите попытку.");
       const pid = await launch(digest);
       if (!Number.isSafeInteger(pid) || pid <= 0)
         throw new InstallerLaunchError("Не удалось подтвердить запуск установщика. Повторите попытку.");

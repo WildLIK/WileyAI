@@ -26,7 +26,8 @@ def probe(tmp_path_factory):
 
 @pytest.mark.parametrize("case", [
     "shutdown", "rebind", "launch-denied", "stop", "role-lost", "permission-lost",
-    "stale", "duplicate", "retry-budget", "status", "silent-input", "external-owner", "vis-callbacks",
+    "stale", "duplicate", "retry-budget", "status", "silent-input", "resume-without-pcm",
+    "external-owner", "vis-callbacks",
 ])
 def test_wake_lifecycle(probe, case):
     java, classes = probe

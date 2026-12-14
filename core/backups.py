@@ -607,10 +607,17 @@ class Backups:
                 "name": bundle.settings["name"], "provider": bundle.settings["provider"],
                 "model": bundle.settings["model"], "base_url": bundle.settings["base_url"]}
 
+    def discard(self, ticket: str):
+        with self.lock:
+            if self.pending and self.pending[0] == ticket:
+                self.pending = None
+
     def restore(self, ticket: str, connections: bool = False, aliases: bool = False) -> dict:
         with self.lock:
             pending = self.pending
-            if not pending or pending[0] != ticket or pending[1] < time.monotonic():
+            if pending and pending[1] < time.monotonic():
+                self.pending = pending = None
+            if not pending or pending[0] != ticket:
                 raise ValueError("Предпросмотр устарел. Выберите и проверьте копию заново")
             self.pending = None  # A preview authorizes at most one attempt.
         _, _, expected, bundle = pending

@@ -1,0 +1,39 @@
+// Opt-in local debug application. Set WILEYAI_QA_OUTPUT to an external scratch directory.
+beforeProject { p ->
+    if (p.path != ':app') return
+    def output = System.getenv('WILEYAI_QA_OUTPUT')
+    if (!output) throw new GradleException('WILEYAI_QA_OUTPUT is required')
+    def scratch = new File(output).canonicalFile
+    def root = new File(p.rootProject.projectDir, '..').canonicalFile
+    if (!scratch.isDirectory() || scratch.toPath().startsWith(root.toPath()))
+        throw new GradleException('An external QA output directory is required')
+    p.layout.buildDirectory.set(new File(scratch, 'apk-build'))
+    p.plugins.withId('com.android.application') {
+        def qa = new File(root, 'scripts/performance/android-wake-qa')
+        def pinned = new File(root, 'local/wakeword26b/vosk-device-model')
+        if (new File(pinned, '.validated').text.trim() !=
+            '961d5ff98a17f4aa6de69864d0aa71fa5bac682301d2b5d17a3f24c5c99a46d4')
+            throw new GradleException('Pinned public Vosk model required')
+        def files = ['am', 'conf', 'graph', 'ivector']
+        def stage = p.tasks.register('stageDiagnosticVosk', Sync) {
+            from(pinned) {
+                include(files.collect { it + '/**' })
+                exclude('**/*.wav', '**/*.pcm', '**/*.flac', '**/*.ogg')
+            }
+            into(p.layout.buildDirectory.dir('diagnostic-assets/wake-probe-model'))
+        }
+        def android = p.extensions.getByName('android')
+        // Set the final applicationId after the ordinary project DSL.
+        p.extensions.getByName('androidComponents').finalizeDsl { dsl ->
+            dsl.defaultConfig.applicationId = 'ru.wildlik.wileyai.mobile.n02diag'
+            dsl.sourceSets.debug.java.srcDir(qa)
+            dsl.sourceSets.debug.manifest.srcFile(new File(qa, 'AndroidManifest.xml'))
+            dsl.sourceSets.debug.assets.setSrcDirs([p.layout.buildDirectory.dir('diagnostic-assets')])
+            dsl.externalNativeBuild.cmake.buildStagingDirectory = new File(scratch, 'cmake')
+        }
+        p.tasks.configureEach {
+            if (name == 'preDebugBuild') dependsOn(stage)
+            if (name in ['prepareWakeComparisonModel', 'prepareStage1WakeModels']) enabled = false
+        }
+    }
+}

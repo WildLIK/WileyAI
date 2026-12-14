@@ -481,15 +481,6 @@ export class Conversation {
         recognized ?? undefined,
         turn.utterance,
       );
-      if (!this.active || version !== this.version) return;
-      if (this.phase === "speaking") {
-        this.cooling = true;
-        await new Promise((resolve) =>
-          setTimeout(resolve, this.options.cooldownMs ?? 300),
-        );
-        if (!this.active || version !== this.version) return;
-        this.segmenter?.reset();
-      }
     } catch (error) {
       if (!this.active || version !== this.version) return;
       if (controller.signal.aborted) {
@@ -497,18 +488,23 @@ export class Conversation {
       } else {
         // Only capture/preparation failures own the whole session. A failed
         // command, STT or TTS is never retried and must not close the lease.
-        const wasSpeaking = this.phase === "speaking";
         controller.abort();
         this.dropQueue();
         this.segmenter?.reset(); this.bargeSegmenter?.reset(); this.vad?.reset();
         this.event("turn_recovered", { ...turn, reason: "turn_error" });
         this.options.onRecover?.(error);
-        if (wasSpeaking) {
-          this.cooling = true;
-          await new Promise(resolve => setTimeout(resolve, this.options.cooldownMs ?? 300));
-        }
       }
     } finally {
+      if (this.active && version === this.version && this.phase === "speaking") {
+        this.cooling = true;
+        const cooldownMs = this.options.cooldownMs ?? 300;
+        if (cooldownMs > 0) await new Promise(resolve => setTimeout(resolve, cooldownMs));
+        if (this.active && version === this.version) {
+          this.segmenter?.reset();
+          this.bargeSegmenter?.reset();
+          this.vad?.reset();
+        }
+      }
       if (this.active && version === this.version) {
         this.currentTurn = undefined;
         this.working = this.cooling = false;
