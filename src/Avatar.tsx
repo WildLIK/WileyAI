@@ -243,6 +243,7 @@ export function Avatar({
       pointer: pointer.current,
       yaw: 0,
       music: music.value,
+      musicEnabled: true,
       pet: 0,
     };
     const readOptions = (now: number) => {
@@ -260,6 +261,7 @@ export function Avatar({
       motionOptions.pointer = pointer.current;
       motionOptions.yaw = pointer.current.yaw;
       motionOptions.music = music.value;
+      motionOptions.musicEnabled = settings.avatar_music !== false;
       motionOptions.pet = Math.min(1, Math.max(0, (petUntil - now) / 650));
       return motionOptions;
     };

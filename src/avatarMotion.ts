@@ -245,6 +245,7 @@ export class AvatarMotion {
       still?: boolean;
       demo?: boolean;
       music?: MusicPulse;
+      musicEnabled?: boolean;
       pet?: number;
     },
     /** Apply the target pose at once, e.g. for the first frame after loading. */
@@ -291,25 +292,27 @@ export class AvatarMotion {
             : signal.phase === "speaking"
               ? "explain"
               : "none";
+    const music = options.musicEnabled === false ? undefined : options.music;
+    const manualDance = this.pose.startsWith("dance");
     const dancing =
       this.petWeight < 0.1 &&
       move &&
-      (this.pose.startsWith("dance") ||
-        (!options.demo &&
-          options.music?.active &&
-          signal.phase === "idle" &&
-          !active));
-    this.danceWeight = !move
+      (manualDance ||
+        (!options.demo && music?.active && signal.phase === "idle" && !active));
+    // A user switch takes effect on the next rendered frame, even when the
+    // old meter sample is still queued or the render clock is running slowly.
+    const stopImmediately = !move || (options.musicEnabled === false && !manualDance && !options.demo);
+    this.danceWeight = stopImmediately
       ? 0
       : THREE.MathUtils.lerp(this.danceWeight, dancing ? 1 : 0, smooth);
     if (!dancing && this.danceWeight < 0.001) this.danceWeight = 0;
     if (dancing)
-      this.dancePhase = options.music?.active
+      this.dancePhase = music?.active
         ? followBeat(
             this.dancePhase,
-            options.music.phase,
+            music.phase,
             delta,
-            options.music.bpm || 120,
+            music.bpm || 120,
             smooth,
           )
         : this.dancePhase + delta * 2;
@@ -370,7 +373,7 @@ export class AvatarMotion {
     const glance = Math.sin(time * 0.48) * Math.sin(time * 0.19) * move;
     const breath = Math.sin(time * 1.7) * move;
     const accent =
-      (options.music?.beat ||
+      (music?.beat ||
         (options.demo && this.pose.startsWith("dance")
           ? Math.max(0, Math.cos(this.dancePhase * Math.PI * 2))
           : 0)) * this.danceWeight;

@@ -233,14 +233,21 @@ test("music and 15/30/60 FPS ignore UI/system reduced motion, respect avatar swi
         side === "left" ? "-1.00" : "1.00",
       );
     }
-    for (const name of [
-      "Танцевать под звук плееров и браузера",
-      "Дыхание, движения в покое и жесты",
-    ]) {
+    const saveAvatarSetting = async (field: "avatar_music" | "avatar_motion", expected: boolean) => {
+      const [saved] = await Promise.all([
+        page.waitForResponse((response) =>
+          new URL(response.url()).pathname === "/settings" && response.request().method() === "PUT"),
+        page.getByRole("button", { name: "Сохранить", exact: true }).click(),
+      ]);
+      expect(saved.ok()).toBe(true);
+      expect((await saved.json())[field]).toBe(expected);
+    };
+    for (const [field, name] of [
+      ["avatar_music", "Танцевать под звук плееров и браузера"],
+      ["avatar_motion", "Дыхание, движения в покое и жесты"],
+    ] as const) {
       await page.getByLabel(name, { exact: true }).uncheck();
-      await page
-        .getByRole("button", { name: "Сохранить", exact: true })
-        .click();
+      await saveAvatarSetting(field, false);
       await expect(stage).toHaveAttribute("data-dancing", "false");
       await expect(stage.locator(".avatar-music-status")).toContainText(
         "выключен",
@@ -253,9 +260,7 @@ test("music and 15/30/60 FPS ignore UI/system reduced motion, respect avatar swi
         ),
       ).toBe(0);
       await page.getByLabel(name, { exact: true }).check();
-      await page
-        .getByRole("button", { name: "Сохранить", exact: true })
-        .click();
+      await saveAvatarSetting(field, true);
       await expect(stage).toHaveAttribute("data-dancing", "true");
     }
     await page.getByRole("button", { name: "◈ Общение", exact: true }).click();
