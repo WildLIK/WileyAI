@@ -124,7 +124,11 @@ class AvatarDemos {
     };
   }
   update(sender, value, renew = false) {
-    if (renew && sender !== this.sender) return;
+    if (renew) {
+      this.refresh();
+      if (sender === this.sender && this.demo) this.at = this.clock();
+      return;
+    }
     if (value === null) return this.release(sender);
     if (
       !value ||

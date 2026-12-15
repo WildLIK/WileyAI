@@ -53,6 +53,10 @@ test("conversation energy grows with recent turns and settles without replaying 
   const first = activity.mark(1000);
   for (let now = 2000; now <= 6000; now += 1000) activity.mark(now);
   assert.ok(activity.value(6000) > first);
+  assert.ok(activity.value(6000) > 0.5);
+  const sparse = new AvatarActivity();
+  for (let turn = 0; turn < 7; turn++) sparse.mark(turn * 12500);
+  assert.equal(sparse.value(75000), 0.5);
   assert.ok(activity.value(40000) < activity.value(6000));
   assert.equal(activity.value(70000), 0);
 });
@@ -184,6 +188,34 @@ test("dance interpolates continuous finite poses and yields to speech, hidden mo
   assert.equal(motion.pose, "none");
   motion.update(6, 0.1, idleAvatar, { ...options, motion: false });
   assert.equal(motion.pose, "none");
+});
+
+test("turning off music drops the automatic dance on the first frame even if a sample is queued", () => {
+  const head = new THREE.Object3D();
+  const vrm = {
+    scene: new THREE.Group(),
+    humanoid: {
+      getNormalizedBoneNode: (name: string) => (name === "head" ? head : null),
+    },
+    update: () => {},
+  } as unknown as VRM;
+  const motion = new AvatarMotion(vrm, 1.8);
+  const options = {
+    motion: true,
+    gaze: true,
+    expressions: true,
+    pointer: { x: 0, y: 0 },
+    yaw: 0,
+    musicEnabled: true,
+    music: { active: true, source: "AIMP", level: 0.7, beat: 0.9, phase: 3, bpm: 120, error: "" },
+  };
+  motion.update(1, 0.1, idleAvatar, options, true);
+  assert.match(motion.pose, /^dance/);
+  const disabled = { ...options, musicEnabled: false };
+  motion.update(1.1, 0.1, idleAvatar, disabled);
+  assert.equal(motion.pose, "none");
+  motion.update(2, 0.1, { ...idleAvatar, gesture: "dance", cue: "test" }, { ...disabled, demo: true }, true);
+  assert.match(motion.pose, /^dance/);
 });
 
 test("three dances have distinct limb motion; full turns stay smooth across loop boundaries", () => {
@@ -360,14 +392,20 @@ test("manual previews share one owner, expire and never replace conversation sta
     "sad",
     "a stale heartbeat cannot reclaim the preview",
   );
+  const revision = demos.state(2).revision;
+  now = 4000;
+  demos.update(2, face, true);
+  assert.equal(demos.state(2).revision, revision);
+  assert.equal(demos.state(2).demo?.signal.emotion, "sad", "an old heartbeat only renews the lease");
   demos.release(1);
   assert.ok(demos.state(2).demo);
   demos.release(2);
   assert.equal(demos.state(1).demo, null);
   assert.throws(() => demos.update(1, { ...face, strength: NaN }));
   demos.update(1, face);
-  now = 16000;
-  assert.equal(demos.state(2).demo, null);
+  now = 20000;
+  demos.update(1, face, true);
+  assert.equal(demos.state(2).demo, null, "an expired owner cannot be revived by a heartbeat");
 });
 
 test("normalized bones and expressions ease back to neutral and close the mouth immediately", () => {

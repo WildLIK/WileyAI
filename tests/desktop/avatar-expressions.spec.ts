@@ -106,7 +106,15 @@ test("VRM expressions: manual controls visibly deform every face, repeat gesture
     await expect(
       avatar.getByRole("button", { name: /Тест|Проверить эмоции/ }),
     ).toHaveCount(0);
+    const other = page.locator(".companion-panel .avatar-stage");
+    const waitForCompanion = async () => {
+      // The settings tab unmounts the companion. Its actual rig must be ready
+      // before a preview starts, including when the controls are reopened.
+      await expect(other).toHaveAttribute("data-ready", "true", { timeout: 20000 });
+      await expect(other).toHaveAttribute("data-render", "running");
+    };
     const tool = await openAvatarTest(app, page);
+    await waitForCompanion();
     tool.on("pageerror", (error) => errors.push(error.message));
     const panel = tool.getByRole("region", {
       name: "Проверка эмоций и жестов",
@@ -144,10 +152,9 @@ test("VRM expressions: manual controls visibly deform every face, repeat gesture
     await stage
       .getByRole("button", { name: "Крупный план лица", exact: true })
       .click();
-    const other = page.locator(".companion-panel .avatar-stage");
+    await page.bringToFront();
     await expect(other).toHaveAttribute("data-testing", "true");
     await mkdir("local/review", { recursive: true });
-    await avatar.waitForTimeout(800);
     let baseline: number[] = [];
     const changed: Record<string, number> = {};
     for (const [name, emotion] of [
@@ -159,19 +166,21 @@ test("VRM expressions: manual controls visibly deform every face, repeat gesture
       ["Спокойствие", "relaxed"],
     ]) {
       await panel.getByRole("button", { name, exact: true }).click();
+      await expect(stage).toHaveAttribute("data-demo", name);
       await expect(stage).toHaveAttribute("data-emotion", emotion);
       await expect(other).toHaveAttribute("data-emotion", emotion);
-      await avatar.waitForTimeout(650);
-      const current = await pixels(avatar);
-      if (emotion === "neutral") baseline = current;
-      changed[emotion] = current.filter(
-        (value, index) => Math.abs(value - baseline[index]) > 20,
-      ).length;
-      if (emotion !== "neutral")
-        expect(
-          changed[emotion],
-          name + " must change rendered face pixels",
-        ).toBeGreaterThan(20);
+      if (emotion === "neutral") {
+        baseline = await pixels(avatar);
+        changed[emotion] = 0;
+      } else {
+        await expect.poll(async () => {
+          const current = await pixels(avatar);
+          changed[emotion] = current.filter(
+            (value, index) => Math.abs(value - baseline[index]) > 20,
+          ).length;
+          return changed[emotion];
+        }, { message: name + " must change rendered face pixels" }).toBeGreaterThan(20);
+      }
       await stage.locator("canvas").screenshot({
         path: `local/review/avatar-emotion-${emotion}.png`,
         omitBackground: true,
@@ -233,9 +242,11 @@ test("VRM expressions: manual controls visibly deform every face, repeat gesture
     ).toHaveAttribute("data-testing", "false");
     expect(errors).toEqual([]);
     const toolAgain = await openAvatarTest(app, page);
-    await toolAgain
-      .getByRole("button", { name: "Нейтрально", exact: true })
-      .click();
+    await waitForCompanion();
+    const neutral = toolAgain.getByRole("button", { name: "Нейтрально", exact: true });
+    await neutral.click();
+    await expect(neutral).toHaveAttribute("aria-pressed", "true");
+    await page.bringToFront();
     await expect(other).toHaveAttribute("data-testing", "true");
     await app.evaluate(({ BrowserWindow }) => {
       const windows = BrowserWindow.getAllWindows();

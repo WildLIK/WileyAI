@@ -99,21 +99,41 @@ test("fairy poses: real chat cues, shared hover poses and global pointer includi
     });
     const errors: string[] = [];
     avatar.on("pageerror", (error) => errors.push(error.message));
-    // Real frontend sends, with a harmless local model fixture: this exercises
-    // reaction routing and tempo without touching the user's model or history.
-    for (const preset of avatarPresets.slice(0, 7)) {
-      await page.locator("textarea").fill(preset.example);
-      await page
-        .getByRole("button", { name: "Отправить", exact: true })
-        .click();
-      await expect(stage).toHaveAttribute("data-pose", preset.gesture);
-      await expect(
-        page.getByRole("button", { name: "Отправить", exact: true }),
-      ).toBeVisible({ timeout: 20000 });
+    // Bound the sender's monotonic clock to one second per turn. The actual
+    // conversation, IPC and avatar render still run, even on a slow runner.
+    const activityClock = await page.evaluateHandle(() => {
+      const own = Object.getOwnPropertyDescriptor(performance, "now");
+      const now = performance.now.bind(performance);
+      let ceiling = now();
+      Object.defineProperty(performance, "now", {
+        configurable: true,
+        value: () => Math.min(now(), ceiling),
+      });
+      return {
+        next() { ceiling += 1000; },
+        restore() {
+          if (own) Object.defineProperty(performance, "now", own);
+          else Reflect.deleteProperty(performance, "now");
+        },
+      };
+    });
+    try {
+      for (const preset of avatarPresets.slice(0, 7)) {
+        await activityClock.evaluate((clock) => clock.next());
+        await page.locator("textarea").fill(preset.example);
+        await page
+          .getByRole("button", { name: "Отправить", exact: true })
+          .click();
+        await expect(stage).toHaveAttribute("data-pose", preset.gesture);
+        await expect(
+          page.getByRole("button", { name: "Отправить", exact: true }),
+        ).toBeVisible({ timeout: 20000 });
+      }
+      await expect.poll(async () => Number(await stage.getAttribute("data-energy"))).toBeGreaterThan(0.5);
+    } finally {
+      await activityClock.evaluate((clock) => clock.restore());
+      await activityClock.dispose();
     }
-    expect(Number(await stage.getAttribute("data-energy"))).toBeGreaterThan(
-      0.5,
-    );
     await page.locator("textarea").fill("Что скажешь про северное сияние?");
     await page.getByRole("button", { name: "Отправить", exact: true }).click();
     await expect(stage).toHaveAttribute("data-emotion", "surprised", { timeout: 20000 });
@@ -183,6 +203,15 @@ test("fairy poses: real chat cues, shared hover poses and global pointer includi
       omitBackground: true,
     });
     await panel.getByRole("button", { name: "Авто", exact: true }).click();
+    await expect.poll(() => tool.isClosed()).toBe(true);
+    await expect(stage).toHaveAttribute("data-testing", "false");
+    // Isolate the pointer's contribution to head yaw from animated idle poses
+    // using the real motion switch. Gaze remains enabled in this mode.
+    await page.getByRole("button", { name: "⚙ Настройки", exact: true }).click();
+    await page.getByRole("tab", { name: "Аватар", exact: true }).click();
+    await page.getByLabel("Дыхание, движения в покое и жесты", { exact: true }).uncheck();
+    await page.getByRole("button", { name: "Сохранить", exact: true }).click();
+    await expect(stage.locator(".avatar-music-status")).toContainText("движения выключены");
     await stage
       .getByRole("button", { name: "Крупный план лица", exact: true })
       .click();
@@ -221,10 +250,19 @@ test("fairy poses: real chat cues, shared hover poses and global pointer includi
           Math.abs(Number(await stage.getAttribute("data-gaze-x")) - expected),
         )
         .toBeLessThan(0.12);
-      await avatar.waitForTimeout(1100);
-      gaze.push(Number(await stage.getAttribute("data-gaze-x")));
-      heads.push(Number(await stage.getAttribute("data-head-yaw")));
-      eyes.push(Number(await stage.getAttribute("data-eye-yaw")));
+      // Read one actual renderer probe at a time. With idle movement off, the
+      // normalized head targets 0.48 rad at full gaze.
+      let sample = { gaze: 0, head: 0, eyes: 0 };
+      await expect.poll(async () => {
+        sample = await stage.evaluate((node) => {
+          const { gazeX, headYaw, eyeYaw } = (node as HTMLElement).dataset;
+          return { gaze: Number(gazeX), head: Number(headYaw), eyes: Number(eyeYaw) };
+        });
+        return Math.abs(sample.head - sample.gaze * 0.48);
+      }).toBeLessThan(0.02);
+      gaze.push(sample.gaze);
+      heads.push(sample.head);
+      eyes.push(sample.eyes);
       await stage.locator("canvas").screenshot({
         path: `local/review/avatar-gaze-${side}.png`,
         omitBackground: true,
