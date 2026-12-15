@@ -411,6 +411,8 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
     peer_memory.attach(app, mobile, store)
     from . import news_digest
     news_digest.attach(app, store)
+    from . import research_runs
+    research_runs.attach(app, store)
     app.state.google_calendar = google
     app.state.telegram = telegram
     app.state.home_assistant = home
@@ -1400,7 +1402,8 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
 
     @app.get("/tools")
     def opening_tools():
-        return {"tools": open_tools.catalog() + audio_tools.catalog(), "access": {field: getattr(store.settings(), field) for field in ACCESS_FIELDS}, "choices": open_tools.choices(), "command_understanding": store.settings().command_understanding}
+        from .tools import AGENT_TOOLS
+        return {"agent_tools": list(AGENT_TOOLS.values()), "tools": open_tools.catalog() + audio_tools.catalog(), "access": {field: getattr(store.settings(), field) for field in ACCESS_FIELDS}, "choices": open_tools.choices(), "command_understanding": store.settings().command_understanding}
 
     @app.get("/device/audio")
     def audio_status():

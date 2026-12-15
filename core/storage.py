@@ -24,6 +24,26 @@ from .mail_drafts import migrate as migrate_mail
 from .contacts import migrate as migrate_contacts
 
 
+def migrate_research(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS research_runs(
+        id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, scope_id TEXT NOT NULL,
+        topic TEXT NOT NULL, sources TEXT NOT NULL, worker TEXT NOT NULL, instance TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'ready', reason TEXT,
+        done INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+        hits TEXT, comparison TEXT, approval TEXT,
+        lease TEXT, lease_until REAL NOT NULL DEFAULT 0,
+        created REAL NOT NULL, updated REAL NOT NULL)""")
+    db.execute("""CREATE INDEX IF NOT EXISTS research_runs_chat ON research_runs(conversation_id, updated DESC)""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS research_runs_delete_chat
+        AFTER DELETE ON conversations BEGIN
+            DELETE FROM research_runs WHERE conversation_id=OLD.id;
+        END""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS research_runs_move_chat
+        AFTER UPDATE OF project_id ON conversations WHEN OLD.project_id IS NOT NEW.project_id BEGIN
+            DELETE FROM research_runs WHERE conversation_id=OLD.id;
+        END""")
+
+
 def now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -112,6 +132,7 @@ class Store:
             memory.migrate(db)
             notifications.migrate(db)
             migrate_documents(db)
+            migrate_research(db)
             if "document_context" not in {row["name"] for row in db.execute("PRAGMA table_info(messages)")}:
                 db.execute("ALTER TABLE messages ADD COLUMN document_context TEXT NOT NULL DEFAULT '[]'")
             migrate_history(db)

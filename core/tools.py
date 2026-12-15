@@ -1,5 +1,6 @@
 """Executable opening tools shared by direct commands, sources and routines."""
 from dataclasses import dataclass
+from typing import Literal
 
 from . import commands, action_dispatch
 
@@ -20,6 +21,22 @@ TOOLS = (
     OpenTool("browser.open", "url", "Открыть сайт", "web.open", "allow_web_open"),
 )
 ACCESS_FIELDS = ("allow_file_open", "allow_app_open", "allow_web_open", "allow_audio_control")
+
+
+@dataclass(frozen=True)
+class AgentTool:
+    id: str
+    scope: str
+    effect: Literal["read", "write", "external", "irreversible"]
+    confirmation: bool
+
+
+AGENT_TOOLS = {tool.id: tool for tool in (
+    AgentTool("documents.search", "documents.selected", "read", False),
+    AgentTool("mcp.compare_document_matches", "mcp.bundled_document_comparison", "read", False),
+    AgentTool("documents.compose", "documents.selected", "read", False),
+    AgentTool("notes.create", "notes.current_space", "write", True),
+)}
 
 
 class ToolDisabled(ValueError):

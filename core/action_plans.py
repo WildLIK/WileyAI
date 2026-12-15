@@ -396,6 +396,14 @@ def check_snapshots(db, plan):
             if not row or snapshot(prepared.step.domain, dict(row)) != expected: raise ValueError(EXPIRED)
 
 
+def create_note_step(db, scope_id, item_id, title, content, created):
+    db.execute("INSERT INTO notes (id,title,content,created,scope_id) VALUES (?,?,?,?,?)",
+               (item_id, title, content, created, scope_id))
+    actual = db.execute("SELECT title,content FROM notes WHERE id=? AND scope_id=?", (item_id, scope_id)).fetchone()
+    if actual is None or actual["title"] != title or actual["content"] != content:
+        raise ValueError("Хранилище не подтвердило запись заметки")
+
+
 def execute(store, pending, now):
     plan = pending.plan
     results, changed = [], set()
@@ -435,7 +443,7 @@ def execute(store, pending, now):
                 else: store._write_task(db, item)
             elif step.domain == "note":
                 if step.action == "delete": db.execute("DELETE FROM notes WHERE id=? AND scope_id=?", (item_id, plan.scope_id))
-                elif step.action == "create": db.execute("INSERT INTO notes (id,title,content,created,scope_id) VALUES (?,?,?,?,?)", (item_id, title, step.content.strip(), created, plan.scope_id))
+                elif step.action == "create": create_note_step(db, plan.scope_id, item_id, title, step.content.strip(), created)
                 else:
                     content = old["content"] + "\n" + step.content.strip() if step.action == "append" else step.content.strip()
                     db.execute("UPDATE notes SET content=? WHERE id=? AND scope_id=?", (content, item_id, plan.scope_id))

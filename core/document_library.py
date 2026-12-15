@@ -6,12 +6,16 @@ import unicodedata
 import uuid
 
 
-def expression(query):
+def search_terms(query, max_terms=12):
     tokens = re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", query).casefold().replace("ё", "е"))
     terms = list(dict.fromkeys(word[:6] if re.fullmatch(r"[а-я]+", word) else word for word in tokens if len(word) >= 2))
-    if len(terms) > 12:
+    if max_terms is not None and len(terms) > max_terms:
         raise ValueError("Для поиска укажите до 12 слов")
-    return " AND ".join('"' + word + '"*' for word in terms)
+    return terms
+
+
+def expression(query):
+    return " AND ".join('"' + word + '"*' for word in search_terms(query))
 
 
 def rebuild_index(db):
@@ -79,16 +83,21 @@ class Library:
         return {"items": [dict(row) | {"preview": row["preview"][:600]} for row in rows], "total": total}
 
     def selected(self, ids, content=True, strict=True):
+        if not ids:
+            return []
+        with self.store.db() as db:
+            db.execute("BEGIN")
+            return self.selected_in(db, ids, content=content, strict=strict)
+
+    def selected_in(self, db, ids, *, content=True, strict=True):
         if len(ids) > 10 or len(set(ids)) != len(ids):
             raise ValueError("Выберите до 10 разных документов")
         if not ids:
             return []
         where, args = self.visible()
         fields = "d.*" if content else "d.id,d.name,d.created,d.scope,d.project_id,length(d.content) AS characters"
-        with self.store.db() as db:
-            db.execute("BEGIN")
-            self.check_chat(db)
-            rows = db.execute(f"SELECT {fields} FROM document_library d WHERE {where} AND d.id IN ({','.join('?' for _ in ids)})", (*args, *ids)).fetchall()
+        self.check_chat(db)
+        rows = db.execute(f"SELECT {fields} FROM document_library d WHERE {where} AND d.id IN ({','.join('?' for _ in ids)})", (*args, *ids)).fetchall()
         found = {row["id"]: dict(row) for row in rows}
         if strict and len(found) != len(ids):
             raise ValueError("Выбранный документ удалён или недоступен в этом чате. Выберите документы заново")

@@ -34,6 +34,15 @@ class Probe {
         voice.unobserve(render);
         voice.begin(3, LiveBarState.Stage.ROUTING, "", 30);
         if (changes[0] != 4) throw new AssertionError();
+
+        voice.begin(4, LiveBarState.Stage.EXECUTING, "", 40);
+        voice.update(4, LiveBarState.Stage.CONFIRM, "");
+        if (voice.snapshot().stage() != LiveBarState.Stage.CONFIRM) throw new AssertionError();
+        voice.end(4, LiveBarState.Stage.CANCELLED);
+        voice.update(4, LiveBarState.Stage.EXECUTING, "");
+        voice.end(4, LiveBarState.Stage.ERROR);
+        if (!voice.terminal() || voice.snapshot().stage() != LiveBarState.Stage.CANCELLED)
+            throw new AssertionError();
     }
 }
 """, encoding="utf-8")

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { scopedRequest, type Doc } from "./api";
 import { ProcessStatus } from "./ProcessStatus";
+import { DocumentResearch } from "./DocumentResearch";
 
 type Page = {
   items: (Doc & { match_offset?: number })[];
@@ -156,6 +157,8 @@ export function DocumentPanel({
           {data.notice}
         </p>
       )}
+      <DocumentResearch key={conversationId} conversationId={conversationId}
+        selected={selected} disabled={disabled} />
       <form
         className="card document-upload"
         onSubmit={(event) => {

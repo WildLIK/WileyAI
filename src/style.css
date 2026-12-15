@@ -2238,6 +2238,33 @@ html:has(.pet-window) {
   margin: 0;
 }
 .document-entry h2,
+.research-panel {
+  margin-bottom: 12px;
+}
+.research-panel > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.research-form {
+  display: grid;
+  gap: 8px;
+  max-width: 46rem;
+  margin-top: 12px;
+}
+.research-form label {
+  display: grid;
+  gap: 6px;
+}
+.research-form label.research-consent {
+  display: flex;
+  align-items: center;
+}
+.research-form .research-consent input {
+  width: auto;
+}
+.research-form > button {
+  justify-self: start;
+}
 .document-preview h2 {
   overflow-wrap: anywhere;
 }
