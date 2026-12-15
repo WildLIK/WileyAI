@@ -191,9 +191,18 @@ test("living VRM: zoom, shared turn, real playback, hidden window, sleep and dis
     });
     await expect(stage).toHaveAttribute("data-render", "running");
     // Emit lifecycle notifications in this isolated Electron process; do not suspend Windows.
-    await avatar.evaluate(async () => {
+    const capture = await avatar.evaluateHandle(async () => {
       const lease = await window.wiley.acquireConversation();
       await window.wiley.updateConversation(lease, "listening");
+      let stopRequested = false;
+      const unsubscribe = window.wiley.onStop(() => { stopRequested = true; });
+      return {
+        stopped: () => stopRequested,
+        release: async () => {
+          unsubscribe();
+          await window.wiley.releaseConversation(lease);
+        },
+      };
     });
     expect(
       (await avatar.evaluate(() => window.wiley.conversationState())).active,
@@ -202,6 +211,11 @@ test("living VRM: zoom, shared turn, real playback, hidden window, sleep and dis
       powerMonitor.emit("suspend");
     });
     await expect(stage).toHaveAttribute("data-render", "paused");
+    await expect.poll(() => capture.evaluate((owner) => owner.stopped())).toBe(true);
+    expect((await avatar.evaluate(() => window.wiley.conversationState())).active).toBe(true);
+    // Holding the lease until this acknowledgement prevents a second owner during cleanup.
+    await capture.evaluate((owner) => owner.release());
+    await capture.dispose();
     const sleepingFrames = await stage.getAttribute("data-render-frames");
     await avatar.waitForTimeout(350);
     expect(await stage.getAttribute("data-render-frames")).toBe(sleepingFrames);
