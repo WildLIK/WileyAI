@@ -19,6 +19,7 @@ dependencies = [
     "telethon>=1.45,<2",
     "num2words>=0.5.14,<0.6",
     "pyjwt[crypto]>=2.10,<3",
+    "mcp==2.3.0",
 ]
 
 [project.optional-dependencies]

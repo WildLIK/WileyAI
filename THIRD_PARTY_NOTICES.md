@@ -22,6 +22,8 @@ runtime/python/Lib/site-packages/*.dist-info. Source and license texts:
 https://github.com/electron/electron, https://github.com/python/cpython,
 https://github.com/astral-sh/uv, https://github.com/facebook/react,
 https://github.com/mrdoob/three.js, https://github.com/pixiv/three-vrm.
+The Windows core includes the MCP Python SDK and mcp-types 2.3.0 (MIT,
+https://github.com/modelcontextprotocol/python-sdk).
 
 Full license texts for React, React DOM, Three.js and three-vrm are in
 resources/licenses. The uv license texts are in resources/runtime/tools.
