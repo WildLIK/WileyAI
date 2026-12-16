@@ -12,19 +12,31 @@ import { openAvatarTest } from "./avatar-test-helper";
 async function pixels(page: Page) {
   return page.locator(".avatar-stage canvas").evaluate(async (node) => {
     const canvas = node as HTMLCanvasElement,
-      gl = canvas.getContext("webgl2")!;
+      gl = canvas.getContext("webgl2")!,
+      stage = canvas.parentElement!;
     for (let attempt = 0; attempt < 20; attempt++) {
-      await new Promise(requestAnimationFrame);
-      const bytes = new Uint8Array(canvas.width * canvas.height * 4);
-      gl.readPixels(
-        0,
-        0,
-        canvas.width,
-        canvas.height,
-        gl.RGBA,
-        gl.UNSIGNED_BYTE,
-        bytes,
-      );
+      // The VRM renderer can skip a browser animation frame. Read only once
+      // its own draw has finished, before the compositor clears the buffer.
+      const bytes = await new Promise<Uint8Array>((resolve) => {
+        const rendered = new MutationObserver(() => {
+          rendered.disconnect();
+          const buffer = new Uint8Array(canvas.width * canvas.height * 4);
+          gl.readPixels(
+            0,
+            0,
+            canvas.width,
+            canvas.height,
+            gl.RGBA,
+            gl.UNSIGNED_BYTE,
+            buffer,
+          );
+          resolve(buffer);
+        });
+        rendered.observe(stage, {
+          attributes: true,
+          attributeFilter: ["data-render-frames"],
+        });
+      });
       const sample: number[] = [];
       for (let y = 0; y < canvas.height; y += 4)
         for (let x = 0; x < canvas.width; x += 4) {
