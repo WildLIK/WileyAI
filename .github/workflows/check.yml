@@ -102,9 +102,11 @@ jobs:
       - run: npx playwright install chromium
       - run: cargo test --locked --manifest-path experiments/rust-core/mcp/Cargo.toml
       - run: cargo build --release --locked --manifest-path experiments/rust-core/mcp/Cargo.toml
-      - run: npm run check
+      - id: windows-check
+        run: npm run check
       - run: npm run test:desktop
       - name: Check Electron research with the Rust MCP experiment enabled
+        if: ${{ !cancelled() && steps.windows-check.outcome == 'success' }}
         run: |
           $binary = 'experiments/rust-core/mcp/target/release/wiley-mcp-research.exe'
           $env:WILEYAI_N07_RUST_MCP_SHA256 = (Get-FileHash $binary -Algorithm SHA256).Hash
