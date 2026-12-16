@@ -431,14 +431,8 @@ export function Avatar({
       appliedHeight = 0,
       appliedRatio = 0;
     const resize = () => {
-      const width = container.clientWidth,
-        height = Math.max(
-          1,
-          container.clientHeight -
-            (parseFloat(
-              getComputedStyle(container).getPropertyValue("--avatar-footer"),
-            ) || 86),
-        );
+      const width = canvas.clientWidth,
+        height = canvas.clientHeight;
       if (!width || !height || contextLost) return;
       const ratio = renderRatio();
       // Resizing the canvas clears it; skip no-op resizes of a paused view.
@@ -451,7 +445,7 @@ export function Avatar({
         appliedHeight = height;
         appliedRatio = ratio;
         renderer.setPixelRatio(ratio);
-        renderer.setSize(width, height);
+        renderer.setSize(width, height, false);
         camera.aspect = width / height;
       }
       if (bounds) fitAvatarCamera(camera, bounds, config.current.zoom, head);
@@ -502,7 +496,8 @@ export function Avatar({
       resize();
       update();
     });
-    observer.observe(container);
+    // The footer can resize the canvas while the stage itself keeps its size.
+    observer.observe(canvas);
     const intersection = new IntersectionObserver(([entry]) => {
       intersecting = entry.isIntersecting;
       update();
