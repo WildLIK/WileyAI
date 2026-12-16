@@ -15,6 +15,9 @@ from .mcp_research_worker import Comparison, MatchRows, TOOL_NAME
 
 WORKER = Path(__file__).with_name("mcp_research_worker.py").resolve()
 PROTOCOL = "2026-07-28"
+_EXPERIMENT_FLAG = "WILEYAI_N07_RUST_MCP_SHA256"
+_RUST_WORKER = (Path(__file__).resolve().parents[1] / "experiments" / "rust-core"
+                / "mcp" / "target" / "release" / "wiley-mcp-research.exe")
 
 # The transport exception format can include raw message fragments. Keep
 # diagnostics on the bounded, payload-free run status surface.
@@ -30,6 +33,25 @@ class Arguments(BaseModel):
 
 class McpFailure(RuntimeError):
     """Fixed status code only. Server diagnostics are never passed to the caller."""
+
+
+class _WorkerDisconnected(McpFailure):
+    """Transport failure outside an authorization check."""
+
+
+def _experimental_command():
+    expected = os.environ.get(_EXPERIMENT_FLAG, "").lower()
+    if (os.name != "nt" or os.environ.get("WILEYAI_TEST") != "1"
+            or os.environ.get("WILEYAI_PACKAGED") == "1"
+            or len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected)):
+        return None
+    try:
+        with _RUST_WORKER.open("rb") as binary:
+            if hashlib.file_digest(binary, "sha256").hexdigest() == expected:
+                return str(_RUST_WORKER), []
+    except OSError:
+        pass
+    return None
 
 
 def worker_fingerprint():
@@ -90,23 +112,24 @@ async def call(tool, arguments, fingerprint, authorize: Callable[[], Awaitable[N
 
     environment = {key: "" for key in DEFAULT_INHERITED_ENV_VARS if key.upper() not in {"SYSTEMROOT", "SYSTEMDRIVE"}}
     environment.update(TEMP=str(scratch), TMP=str(scratch))
-    command, args = worker_command()
-    params = StdioServerParameters(
-        command=command,
-        args=args,
-        env=environment,
-        cwd=scratch,
-    )
-    try:
-        # MCP owns process termination, including task cancellation. The worker
-        # is bundled code. This transport grants no isolation for arbitrary programs.
-        with anyio.fail_after(10), open(os.devnull, "w") as stderr:
+
+    async def exchange(command, args, stderr):
+        params = StdioServerParameters(command=command, args=args, env=environment, cwd=scratch)
+        authorizing = False
+
+        async def verify():
+            nonlocal authorizing
+            authorizing = True
+            await authorize()
+            authorizing = False
+
+        try:
             async with Client(
                 stdio_client(params, errlog=stderr),
                 mode=PROTOCOL, cache=None, read_timeout_seconds=6,
                 message_handler=_ignore_message, input_required_max_rounds=0,
             ) as client:
-                await authorize()
+                await verify()
                 listing = await client.list_tools()
                 if client.protocol_version != PROTOCOL or listing.next_cursor or len(listing.tools) != 1:
                     raise McpFailure("mcp_contract_changed")
@@ -117,20 +140,30 @@ async def call(tool, arguments, fingerprint, authorize: Callable[[], Awaitable[N
                 if (offered.name != TOOL_NAME or offered.input_schema != required
                         or offered.output_schema not in (None, Comparison.model_json_schema())):
                     raise McpFailure("mcp_contract_changed")
-                await authorize()
+                await verify()
                 result = await client.call_tool(tool, data.model_dump())
                 return validate_result(result, data.rows)
+        except Exception as error:
+            while isinstance(error, ExceptionGroup) and len(error.exceptions) == 1:
+                error = error.exceptions[0]
+            if isinstance(error, McpFailure):
+                raise error from None
+            if isinstance(error, TimeoutError) or getattr(error, "code", None) in {-32001, 408}:
+                raise McpFailure("mcp_timeout") from None
+            if authorizing:
+                raise McpFailure("mcp_disconnected") from None
+            raise _WorkerDisconnected("mcp_disconnected") from None
+
+    try:
+        # Each context owns process reaping, including cancellation. A single
+        # deadline covers both attempts, and only this read-only tool can fail over.
+        with anyio.fail_after(10), open(os.devnull, "w") as stderr:
+            experimental = _experimental_command()
+            if experimental is not None:
+                try:
+                    return await exchange(*experimental, stderr)
+                except _WorkerDisconnected:
+                    await authorize()
+            return await exchange(*worker_command(), stderr)
     except TimeoutError:
         raise McpFailure("mcp_timeout") from None
-    except McpFailure:
-        raise
-    except Exception as error:
-        # A task group can wrap the original, safe authorization error.
-        while isinstance(error, ExceptionGroup) and len(error.exceptions) == 1:
-            error = error.exceptions[0]
-        if isinstance(error, McpFailure):
-            raise error from None
-        if isinstance(error, TimeoutError) or getattr(error, "code", None) in {-32001, 408}:
-            raise McpFailure("mcp_timeout") from None
-        # Avoid serializing arbitrary server diagnostics.
-        raise McpFailure("mcp_disconnected") from None
