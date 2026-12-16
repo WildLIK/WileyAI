@@ -210,7 +210,22 @@ test("fairy poses: real chat cues, shared hover poses and global pointer includi
     await page.getByRole("button", { name: "⚙ Настройки", exact: true }).click();
     await page.getByRole("tab", { name: "Аватар", exact: true }).click();
     await page.getByLabel("Дыхание, движения в покое и жесты", { exact: true }).uncheck();
-    await page.getByRole("button", { name: "Сохранить", exact: true }).click();
+    const [saved, avatarSettings] = await Promise.all([
+      page.waitForResponse((response) =>
+        new URL(response.url()).pathname === "/settings" &&
+        response.request().method() === "PUT",
+      ),
+      avatar.waitForResponse(async (response) =>
+        new URL(response.url()).pathname === "/settings" &&
+        response.request().method() === "GET" &&
+        response.ok() &&
+        (await response.json()).avatar_motion === false,
+      ),
+      page.getByRole("button", { name: "Сохранить", exact: true }).click(),
+    ]);
+    expect(saved.ok()).toBe(true);
+    expect(await saved.json()).toMatchObject({ avatar_motion: false, avatar_gaze: true });
+    expect(await avatarSettings.json()).toMatchObject({ avatar_motion: false, avatar_gaze: true });
     await expect(stage.locator(".avatar-music-status")).toContainText("движения выключены");
     await stage
       .getByRole("button", { name: "Крупный план лица", exact: true })
