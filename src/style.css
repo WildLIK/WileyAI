@@ -855,6 +855,8 @@ small {
 }
 .avatar-stage canvas {
   display: block;
+  width: 100%;
+  height: max(1px, calc(100% - var(--avatar-footer, 86px)));
   touch-action: none;
   cursor: grab;
 }

@@ -4,13 +4,19 @@ export function AvatarMinimal() {
   useEffect(() => {
     const host = document.querySelector<HTMLElement>(".pet-window")!;
     let live = true;
+    let receivedUpdate = false;
     const accept = (value: { minimal: boolean }) => {
       if (live) host.dataset.minimal = String(value.minimal);
     };
-    const off = window.wiley.onAvatarControls(accept);
+    const off = window.wiley.onAvatarControls((value) => {
+      receivedUpdate = true;
+      accept(value);
+    });
     void window.wiley
       .avatarControls()
-      .then(accept)
+      .then((value) => {
+        if (!receivedUpdate) accept(value);
+      })
       .catch(() => {});
     const context = (event: MouseEvent) => {
       if (!event.defaultPrevented && host.dataset.minimal === "true") {

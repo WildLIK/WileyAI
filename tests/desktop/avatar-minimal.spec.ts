@@ -68,6 +68,43 @@ test("only the fairy and action caption remain; restore controls and persist the
     await page.reload();
     let avatar = await open(page);
     let stage = avatar.locator(".avatar-stage");
+    await expect(avatar.locator(".pet-window")).toHaveAttribute(
+      "data-minimal",
+      "false",
+    );
+    await expect(stage).toHaveAttribute("data-render", "running");
+    await test.step("a footer-only layout change resizes the WebGL drawing buffer", async () => {
+      const canvas = stage.locator("canvas");
+      try {
+        await stage.evaluate((element) =>
+          element.style.setProperty("--avatar-footer", "48px"),
+        );
+        await expect
+          .poll(() =>
+            canvas.evaluate((element) => {
+              const view = element as HTMLCanvasElement;
+              const available = view.parentElement!.clientHeight - 48;
+              const ratio = devicePixelRatio >= 1.5 ? 1.25 : devicePixelRatio;
+              return {
+                css: view.clientHeight - available,
+                buffer: view.height - Math.floor(available * ratio),
+              };
+            }),
+          )
+          .toEqual({ css: 0, buffer: 0 });
+      } finally {
+        await stage.evaluate((element) =>
+          element.style.removeProperty("--avatar-footer"),
+        );
+      }
+      await expect
+        .poll(() =>
+          canvas.evaluate(
+            (element) => element.parentElement!.clientHeight - element.clientHeight,
+          ),
+        )
+        .toBe(86);
+    });
     const normalHeight = (await stage.locator("canvas").boundingBox())!.height;
     await stage
       .getByRole("button", { name: "Статистика 3D", exact: true })
@@ -129,7 +166,15 @@ test("only the fairy and action caption remain; restore controls and persist the
       await window.wiley.clickThrough(false);
       await window.wiley.minimalAvatar(true);
     });
+    await assertMinimal();
+    const previousDocument = await avatar.evaluate(() => performance.timeOrigin);
     await avatar.reload();
+    expect(await avatar.evaluate(() => performance.timeOrigin)).toBeGreaterThan(
+      previousDocument,
+    );
+    expect(
+      await avatar.evaluate(() => window.wiley.avatarControls()),
+    ).toMatchObject({ minimal: true, clickThrough: false });
     await expect(stage).toHaveAttribute("data-ready", "true");
     await assertMinimal();
     await mkdir("local/review", { recursive: true });
