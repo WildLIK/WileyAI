@@ -1,4 +1,5 @@
 use serde_json::{json, Value};
+use std::cmp::Reverse;
 use std::io::{self, BufRead, Read, Write};
 
 const PROTOCOL: &str = "2026-07-28";
@@ -33,7 +34,7 @@ fn comparison(arguments: &Value) -> Option<Value> {
 
     let mut order = [0, 1, 2, 3, 4];
     let order = &mut order[..rows.len()];
-    order.sort_unstable_by_key(|&index| (u32::MAX - masks[index].count_ones(), index));
+    order.sort_unstable_by_key(|&index| (Reverse(masks[index].count_ones()), index));
     let shared = masks[..rows.len()]
         .iter()
         .copied()
@@ -86,16 +87,13 @@ fn fault(id: Value, code: i32, message: &str) -> Value {
 }
 
 fn respond(request: Value) -> Option<Value> {
-    let id = request.get("id").cloned().unwrap_or(Value::Null);
     let Some(method) = request.get("method").and_then(Value::as_str) else {
         return Some(fault(Value::Null, -32600, "Invalid request"));
     };
     if request["jsonrpc"] != "2.0" {
         return Some(fault(Value::Null, -32600, "Invalid request"));
     }
-    if request.get("id").is_none() {
-        return None;
-    }
+    let id = request.get("id")?.clone();
     if !id.is_string() && id.as_i64().is_none() && id.as_u64().is_none() {
         return Some(fault(Value::Null, -32600, "Invalid request"));
     }
