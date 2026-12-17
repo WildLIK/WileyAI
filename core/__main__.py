@@ -1,4 +1,5 @@
 import argparse
+import asyncio
 import os
 import socket
 import sys
@@ -29,6 +30,28 @@ def wait_for_parent():
         time.sleep(0.2)
 
 
+class DesktopServer(uvicorn.Server):
+    async def serve(self, sockets=None):
+        loop = asyncio.get_running_loop()
+
+        def request_shutdown():
+            # Release read-only research leases before Uvicorn drains requests
+            # and before Electron's timeout can kill the entire process.
+            self.config.app.state.research.stop_active()
+            self.should_exit = True
+
+        def stop_after_parent():
+            wait_for_parent()
+            try:
+                loop.call_soon_threadsafe(request_shutdown)
+            except RuntimeError:
+                # The event loop may already have stopped after another signal.
+                pass
+
+        threading.Thread(target=stop_after_parent, name="desktop-lifecycle", daemon=True).start()
+        await super().serve(sockets=sockets)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=0)
@@ -39,13 +62,8 @@ def main():
     sock.bind(("127.0.0.1", args.port))
     app.state.local_port = sock.getsockname()[1]
     print(f"WILEYAI_PORT={sock.getsockname()[1]}", flush=True)
-    server = uvicorn.Server(uvicorn.Config(app, log_level="warning", access_log=False))
-    if args.parent_stdin:
-        def stop_after_parent():
-            wait_for_parent()
-            server.should_exit = True
-        threading.Thread(target=stop_after_parent, name="desktop-lifecycle", daemon=True).start()
-    server.run(sockets=[sock])
+    server = DesktopServer if args.parent_stdin else uvicorn.Server
+    server(uvicorn.Config(app, log_level="warning", access_log=False)).run(sockets=[sock])
 
 
 if __name__ == "__main__":

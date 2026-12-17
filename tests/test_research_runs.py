@@ -273,3 +273,37 @@ def test_real_sdk_deadline_and_cleanup(tmp_path, monkeypatch):
     assert time.monotonic() - started < 20
     assert not psutil.pid_exists(int(marker.read_text()))
     assert not store.list("notes")
+
+
+def test_desktop_shutdown_releases_active_lease_without_repeating_search(tmp_path):
+    store = Store(tmp_path)
+    goal = inputs(store)
+
+    async def scenario():
+        started = asyncio.Event()
+
+        async def hold(*args):
+            started.set()
+            await asyncio.Future()
+
+        runtime = Runtime(host=hold)
+        runtime.create(store, goal)
+        request = asyncio.create_task(runtime.advance(store, goal.id))
+        await asyncio.wait_for(started.wait(), timeout=3)
+        runtime.stop_active()
+        state = await asyncio.wait_for(request, timeout=3)
+        assert state["status"] == "ready"
+        assert state["steps"][0]["status"] == "verified"
+        assert not store.list("notes")
+        with pytest.raises(HTTPException) as stopped:
+            await runtime.advance(store, goal.id)
+        assert stopped.value.status_code == 503
+        later = Runtime()
+        draft = await later.advance(store, goal.id)
+        assert draft["status"] == "confirmation"
+        approved = later.confirm(store, goal.id, draft["preview"]["digest"])
+        assert approved["status"] == "completed"
+        assert later.confirm(store, goal.id, draft["preview"]["digest"]) == approved
+        assert len(store.list("notes")) == 1
+
+    asyncio.run(scenario())

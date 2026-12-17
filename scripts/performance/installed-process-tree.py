@@ -1,6 +1,7 @@
 """Measure an installed Electron process tree. Accept a PID, never a command."""
 
 import json
+from pathlib import Path
 import sys
 import threading
 import time
@@ -43,5 +44,37 @@ def measure(pid):
                       "rust_images": sorted(rust_images), "window_seconds": time.monotonic() - started}))
 
 
+def hold_worker(pid, expected_image):
+    app = psutil.Process(pid)
+    expected = Path(expected_image)
+    expires = time.monotonic() + 8
+    worker = None
+    print("ready", flush=True)
+    try:
+        while worker is None and time.monotonic() < expires:
+            for process in app.children(recursive=True):
+                try:
+                    if process.name().lower() == expected.name.lower() and Path(process.exe()) == expected:
+                        process.suspend()
+                        worker = process
+                        break
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+            if worker is None:
+                time.sleep(0.001)
+        print("held" if worker else "not observed", flush=True)
+        if worker is None:
+            return
+        sys.stdin.read(1)
+        print(json.dumps({"worker_gone": not worker.is_running()}), flush=True)
+    finally:
+        if worker is not None and worker.is_running():
+            worker.resume()
+
+
 if __name__ == "__main__":
-    measure(int(sys.argv[1]))
+    pid = int(sys.argv[1])
+    if len(sys.argv) == 3:
+        hold_worker(pid, sys.argv[2])
+    else:
+        measure(pid)

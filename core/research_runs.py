@@ -61,6 +61,12 @@ class Runtime:
         self.host = host or mcp_host.call
         self.clock = clock
         self.active = {}
+        self.stopping = False
+
+    def stop_active(self):
+        self.stopping = True
+        for worker in self.active.values():
+            worker.cancel()
 
     def _view(self, row, preview=None):
         status = row["status"]
@@ -234,6 +240,8 @@ class Runtime:
             return True
 
     async def advance(self, scoped, run_id):
+        if self.stopping:
+            raise HTTPException(503, "WileyAI завершает работу")
         lease = uuid.uuid4().hex
         if run_id in self.active or not self._claim(scoped, run_id, lease):
             return self.get(scoped, run_id)

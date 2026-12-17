@@ -115,3 +115,75 @@ def test_packaged_authorization_revoked_after_ipc_failure(installed, monkeypatch
     with pytest.raises(mcp_host.McpFailure, match="permission_revoked"):
         asyncio.run(call(tmp_path, stop))
     assert checks == 4
+
+
+@pytest.mark.parametrize("reason", ["timeout", "cancel"])
+def test_packaged_stalled_worker_is_reaped_without_fallback(installed, monkeypatch, tmp_path, reason):
+    _, _, worker = installed
+    monkeypatch.setattr(mcp_host, "worker_command", unexpected_python)
+
+    async def exercise():
+        checks = 0
+        ready = asyncio.Event()
+        proc = None
+
+        async def hold():
+            nonlocal checks, proc
+            checks += 1
+            if checks == 3:
+                proc = child(worker)
+                proc.suspend()
+                ready.set()
+                if reason == "cancel":
+                    await asyncio.Future()
+
+        task = asyncio.create_task(call(tmp_path, hold))
+        try:
+            await asyncio.wait_for(ready.wait(), 10)
+            if reason == "cancel":
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                with pytest.raises(mcp_host.McpFailure, match="mcp_timeout"):
+                    await task
+            assert not proc.is_running()
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            if proc is not None and proc.is_running():
+                proc.kill()
+                proc.wait(5)
+
+    asyncio.run(exercise())
+
+
+def test_incompatible_live_tool_switches_to_python_before_call(installed, monkeypatch, tmp_path):
+    import mcp
+
+    _, _, worker = installed
+    original = mcp.Client.list_tools
+    listing = []
+    calls = []
+
+    async def schema(client, *args, **kwargs):
+        result = await original(client, *args, **kwargs)
+        listing.append(result)
+        if len(listing) == 1:
+            child(worker)
+            changed = result.tools[0].model_copy(update={"name": "another_tool"})
+            return result.model_copy(update={"tools": [changed]})
+        return result
+
+    original_call = mcp.Client.call_tool
+
+    async def call_tool(client, tool, *args, **kwargs):
+        calls.append(tool)
+        return await original_call(client, tool, *args, **kwargs)
+
+    monkeypatch.setattr(mcp.Client, "list_tools", schema)
+    monkeypatch.setattr(mcp.Client, "call_tool", call_tool)
+    asyncio.run(call(tmp_path))
+    assert len(listing) == 2
+    assert calls == [mcp_host.TOOL_NAME]

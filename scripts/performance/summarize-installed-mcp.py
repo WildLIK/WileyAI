@@ -22,6 +22,7 @@ def summarize(data):
             "first_receipt_ms": summary([run["rows"][0]["receiptMs"] for run in runs]),
             "warm_receipt_ms": summary([row["receiptMs"] for run in runs for row in run["rows"][1:]]),
             "startup_ms": summary([run["startupMs"] for run in runs]),
+            "pre_trial_system_busy_percent": summary([100 * run["systemBusy"] for run in runs if "systemBusy" in run]),
             "tree_rss_mib": summary([run["tree"]["peak_rss_bytes"] / 2**20 for run in runs]),
             "tree_cpu_s": summary([run["tree"]["cpu_seconds"] for run in runs]),
             "turns_per_s": summary([5000 / run["elapsedMs"] for run in runs]),

@@ -185,6 +185,66 @@ async function speech(api) {
   return performance.now() - started;
 }
 
+async function closeDuringMcp() {
+  const data = await mkdtemp(join(root, "close-"));
+  const app = await launch(data, true);
+  let hold;
+  try {
+    const api = await connection(app);
+    const scope = await docs(api);
+    const id = randomBytes(16).toString("hex");
+    const goal = await api("/plans/research" + scope.search, "POST", {
+      id, document_ids: scope.ids, topic: "solar panels", allow_comparison: true,
+    });
+    assert.equal(goal.status, "ready");
+
+    hold = spawn(python, [join(project, "scripts", "performance", "installed-process-tree.py"),
+      String(app.process().pid), worker], { stdio: ["pipe", "pipe", "inherit"], windowsHide: true });
+    const ended = once(hold, "close");
+    const timeline = createInterface({ input: hold.stdout })[Symbol.asyncIterator]();
+    assert.equal((await timeline.next()).value, "ready");
+    const pending = api("/plans/research/" + id + "/run" + scope.search, "POST").catch(() => null);
+    assert.equal((await timeline.next()).value, "held");
+    await app.close();
+    hold.stdin.end("x");
+    assert.equal(JSON.parse((await timeline.next()).value).worker_gone, true);
+    assert.equal((await ended)[0], 0);
+    await pending;
+
+    const restarted = await launch(data, true);
+    try {
+      const backend = await connection(restarted);
+      assert.deepEqual(await backend("/notes" + scope.search), []);
+      const route = "/plans/research/" + id;
+      const checkpoint = await backend(route + scope.search);
+      assert.equal(checkpoint.status, "ready");
+      assert.equal(checkpoint.steps[0].status, "verified");
+      const draft = await backend(route + "/run" + scope.search, "POST");
+      assert.equal(draft.status, "confirmation");
+      const confirmation = { digest: draft.preview.digest };
+      const receipt = await backend(route + "/confirm" + scope.search, "POST", confirmation);
+      assert.equal(receipt.status, "completed");
+      assert.deepEqual(await backend(route + "/confirm" + scope.search, "POST", confirmation), receipt);
+      assert.equal((await backend("/notes" + scope.search)).length, 1);
+    } finally {
+      await restarted.close();
+    }
+    console.log("Closed with active MCP IPC. Worker exited and restart produced no duplicate note.");
+  } finally {
+    if (hold && !hold.stdin.destroyed) hold.stdin.end();
+    await app.close().catch(() => {});
+  }
+}
+
+function cpuTicks() {
+  let total = 0, idle = 0;
+  for (const { times } of cpus()) {
+    total += Object.values(times).reduce((sum, value) => sum + value, 0);
+    idle += times.idle;
+  }
+  return { total, idle };
+}
+
 async function bench() {
   assert.ok(Number.isInteger(pairs) && pairs >= 1 && pairs <= 60);
   const results = [];
@@ -200,7 +260,10 @@ async function bench() {
         const startupMs = performance.now() - t0;
         const scope = await docs(api);
         // Keep the idle window and the settings identical in both modes.
+        const idleStart = cpuTicks();
         await new Promise((done) => setTimeout(done, 1000));
+        const idleEnd = cpuTicks();
+        const systemBusy = 1 - (idleEnd.idle - idleStart.idle) / Math.max(1, idleEnd.total - idleStart.total);
         const stop = await monitor(app.process().pid);
         const start = performance.now();
         const rows = [];
@@ -231,7 +294,7 @@ async function bench() {
           }
           assert.equal((await api("/notes" + scope.search)).length, 8);
         }
-        block[variant] = { startupMs, elapsedMs, tree, rows, voiceRows, voiceUnavailable, version: health.version };
+        block[variant] = { startupMs, elapsedMs, systemBusy, tree, rows, voiceRows, voiceUnavailable, version: health.version };
       } finally {
         await app.close();
       }
@@ -249,10 +312,14 @@ async function bench() {
   assert.ok(results.some((block) => block.rust.tree.rust_images.length));
 }
 
-if (unpacked || mode === "clean") await smoke();
+if (unpacked) {
+  await smoke();
+  await closeDuringMcp();
+} else if (mode === "clean") await smoke();
 else if (mode === "seed") await preservation(true);
 else if (mode === "probe") {
   await preservation(false);
   await smoke();
+  await closeDuringMcp();
   await bench();
 } else throw new Error("Specify seed or probe");
