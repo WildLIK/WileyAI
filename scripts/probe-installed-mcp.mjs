@@ -1,0 +1,228 @@
+// Run only on a disposable Windows VM after a real NSIS install.
+import { _electron as electron } from "@playwright/test";
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { join, resolve, dirname } from "node:path";
+import { cpus, tmpdir } from "node:os";
+import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
+import { randomBytes, createHash } from "node:crypto";
+import { once } from "node:events";
+
+const [binary, work, mode, pairsArgument] = process.argv.slice(2);
+const pairs = Number(pairsArgument);
+const root = resolve(work);
+const application = resolve(binary);
+const exeDirectory = dirname(application);
+const project = resolve(import.meta.dirname, "..");
+const unpacked = mode === "unpacked";
+assert.equal(application, unpacked
+  ? join(project, "local", "releases", "win-unpacked", "WileyAI.exe")
+  : join(root, "Установка Уайли", "WileyAI.exe"));
+assert.ok(root.startsWith(resolve(unpacked ? tmpdir() : process.env.RUNNER_TEMP) + "\\"));
+const marker = "WileyAI N07.1 upgrade fixture";
+const profile = join(root, "Стенд Уайли");
+const worker = join(exeDirectory, "resources", "backend", "mcp-worker", "wiley-mcp-research.exe");
+const savedWorker = worker + ".qa";
+const python = join(project, ".venv", "Scripts", "python.exe");
+
+async function launch(data, rust) {
+  await mkdir(data, { recursive: true });
+  const clean = Object.fromEntries(Object.entries(process.env)
+    .filter(([name]) => !/^WILEYAI_/i.test(name)));
+  const env = {
+    ...clean, WILEYAI_TEST: "1", WILEYAI_DATA_DIR: data,
+    WILEYAI_PACKAGED_MCP_RUST: rust ? "1" : "0",
+    PATH: join(process.env.SystemRoot, "System32"),
+    TEMP: data, TMP: data, TMPDIR: data,
+  };
+  return electron.launch({
+    executablePath: application, cwd: data, env, args: ["--mute-audio"], timeout: 60000,
+  });
+}
+
+async function connection(app) {
+  const page = await app.firstWindow({ timeout: 30000 });
+  await page.waitForFunction(async () => Boolean(await window.wiley?.connection()),
+    null, { timeout: 45000 });
+  const { url, token } = await page.evaluate(() => window.wiley.connection());
+  assert.equal(new URL(url).hostname, "127.0.0.1");
+  return async (route, method = "GET", data) => {
+    const headers = { Authorization: "Bearer " + token };
+    if (data && !(data instanceof FormData)) headers["Content-Type"] = "application/json";
+    const response = await fetch(url + route, {
+      method, headers, body: data instanceof FormData ? data : JSON.stringify(data),
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!response.ok) throw new Error(method + " " + route.split("?")[0] + " failed: " + response.status);
+    return response.json();
+  };
+}
+
+async function monitor(pid) {
+  const sensor = spawn(python, [join(project, "scripts", "performance", "installed-process-tree.py"), String(pid)],
+    { stdio: ["pipe", "pipe", "inherit"], windowsHide: true });
+  const ended = once(sensor, "close");
+  const lines = createInterface({ input: sensor.stdout })[Symbol.asyncIterator]();
+  assert.equal((await lines.next()).value, "ready");
+  return async () => {
+    sensor.stdin.end("x");
+    const { value } = await lines.next();
+    assert.equal((await ended)[0], 0);
+    return JSON.parse(value);
+  };
+}
+
+async function docs(api) {
+  const chat = (await api("/conversations", "POST", { title: "Synthetic document comparison" })).id;
+  const search = "?conversation_id=" + encodeURIComponent(chat);
+  const ids = [];
+  for (const [file, value] of [["roof.txt", 24], ["yard.txt", 18], ["lab.txt", 20]]) {
+    const form = new FormData();
+    form.set("file", new Blob(["Solar panels produced " + value + " kWh."], { type: "text/plain" }), file);
+    ids.push((await api("/documents" + search, "POST", form)).id);
+  }
+  return { ids, search };
+}
+
+async function turn(api, { ids, search: query }, confirm = true) {
+  const id = randomBytes(16).toString("hex");
+  const path = "/plans/research/" + id;
+  const start = performance.now();
+  const goal = await api("/plans/research" + query, "POST", {
+    id, document_ids: ids, topic: "solar panels", allow_comparison: true,
+  });
+  assert.equal(goal.status, "ready");
+  const review = await api(path + "/run" + query, "POST");
+  assert.equal(review.status, "confirmation", review.reason);
+  const reviewMs = performance.now() - start;
+  for (const expected of ["24 kWh", "18 kWh", "20 kWh"]) {
+    assert.ok(review.preview.text.includes(expected));
+  }
+  const semanticDigest = createHash("sha256").update(review.preview.text).digest("hex");
+  if (!confirm) return { id, semanticDigest, reviewMs };
+  const confirmation = { digest: review.preview.digest };
+  const receipt = await api(path + "/confirm" + query, "POST", confirmation);
+  const receiptMs = performance.now() - start;
+  assert.equal(receipt.status, "completed");
+  assert.deepEqual(await api(path + "/confirm" + query, "POST", confirmation), receipt);
+  return { receiptMs, reviewMs, semanticDigest };
+}
+
+async function preservation(write) {
+  const app = await launch(profile, false);
+  try {
+    const api = await connection(app);
+    if (write) {
+      await api("/settings", "PUT", { ui_theme: "ice" });
+      await api("/memories", "POST", { text: marker, category: "fact" });
+      await api("/notes", "POST", { title: marker, content: marker });
+    }
+    assert.equal((await api("/settings")).ui_theme, "ice");
+    assert.ok(JSON.stringify(await api("/memories")).includes(marker));
+    assert.ok(JSON.stringify(await api("/notes")).includes(marker));
+    const health = await api("/health");
+    console.log("Installed version and preserved fixture:", health.version);
+    if (!write) {
+      const expected = JSON.parse(await readFile(join(project, "release-version.json"), "utf8"));
+      assert.equal(health.version, expected.version);
+      const built = JSON.parse(await readFile(join(exeDirectory, "resources", "build-info.json"), "utf8"));
+      assert.equal(built.git_commit, process.env.GITHUB_SHA);
+      assert.equal(built.git_dirty, false);
+    }
+  } finally {
+    await app.close();
+  }
+}
+
+async function smoke() {
+  const data = await mkdtemp(join(root, "restart-"));
+  let app = await launch(data, true);
+  try {
+    const api = await connection(app);
+    const scope = await docs(api);
+    const draft = await turn(api, scope, false);
+    assert.deepEqual(await api("/notes" + scope.search), []);
+    await app.close();
+    app = await launch(data, true);
+    const after = await connection(app);
+    const target = "/plans/research/" + draft.id;
+    const run = await after(target + scope.search);
+    assert.equal(run.status, "confirmation");
+    const receipt = await after(target + "/confirm" + scope.search, "POST", { digest: run.preview.digest });
+    assert.equal(receipt.status, "completed");
+    assert.equal((await after("/notes" + scope.search)).length, 1);
+  } finally {
+    await app.close();
+  }
+
+  await rename(worker, savedWorker);
+  try {
+    const fixture = await mkdtemp(join(root, "fallback-"));
+    const victim = await launch(fixture, true);
+    try {
+      const api = await connection(victim);
+      const scope = await docs(api);
+      await turn(api, scope);
+      assert.equal((await api("/notes" + scope.search)).length, 1);
+    } finally {
+      await victim.close();
+    }
+  } finally {
+    await rename(savedWorker, worker);
+  }
+}
+
+async function bench() {
+  assert.ok(Number.isInteger(pairs) && pairs >= 1 && pairs <= 60);
+  const results = [];
+  for (let pair = 0; pair < pairs; pair++) {
+    const block = {};
+    for (const variant of pair % 2 ? ["rust", "python"] : ["python", "rust"]) {
+      const data = await mkdtemp(join(root, "bench-"));
+      const t0 = performance.now();
+      const app = await launch(data, variant === "rust");
+      try {
+        const api = await connection(app);
+        const health = await api("/health");
+        const startupMs = performance.now() - t0;
+        const scope = await docs(api);
+        // Keep the idle window and the settings identical in both modes.
+        await new Promise((done) => setTimeout(done, 1000));
+        const start = performance.now();
+        const stop = await monitor(app.process().pid);
+        const rows = [];
+        let tree;
+        try {
+          for (let sample = 0; sample < 5; sample++) rows.push(await turn(api, scope));
+        } finally {
+          tree = await stop();
+        }
+        const elapsedMs = performance.now() - start;
+        assert.ok(tree.samples && tree.peak_rss_bytes);
+        if (variant === "python") assert.deepEqual(tree.rust_images, []);
+        else assert.ok(tree.rust_images.every((image) => image === worker.toLowerCase()));
+        assert.equal((await api("/notes" + scope.search)).length, 5);
+        block[variant] = { startupMs, elapsedMs, tree, rows, version: health.version };
+      } finally {
+        await app.close();
+      }
+      await rm(data, { recursive: true, force: true, maxRetries: 5 });
+    }
+    assert.deepEqual(block.python.rows.map((row) => row.semanticDigest), block.rust.rows.map((row) => row.semanticDigest));
+    results.push(block);
+    await writeFile(join(root, "installed-pairs.json"), JSON.stringify({
+      cpu: cpus()[0]?.model, logical: cpus().length, revision: process.env.GITHUB_SHA, pairs: results,
+    }, null, 2));
+    console.log("Paired installed block %d/%d, Rust observed in block: %s", pair + 1, pairs, block.rust.tree.rust_images.length > 0);
+  }
+  assert.ok(results.some((block) => block.rust.tree.rust_images.length));
+}
+
+if (unpacked || mode === "clean") await smoke();
+else if (mode === "seed") await preservation(true);
+else if (mode === "probe") {
+  await preservation(false);
+  await smoke();
+  await bench();
+} else throw new Error("Specify seed or probe");

@@ -8,6 +8,11 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      installed_mcp:
+        description: Run the NSIS installation and 30-pair performance test on a hosted Windows VM
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -116,4 +121,34 @@ jobs:
         with:
           name: desktop-failure-diagnostics
           path: test-results/
+          retention-days: 7
+
+  windows-installed-mcp:
+    if: github.event_name == 'workflow_dispatch' && inputs.installed_mcp
+    runs-on: windows-latest
+    timeout-minutes: 55
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          version: '0.11.29'
+      - run: uv sync --locked --extra dev
+      - run: npm ci
+      - run: npm run package:win
+      - run: ./scripts/test-installed-mcp.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: installed-mcp-measurements
+          path: ${{ runner.temp }}/wileyai-installed-mcp/installed-pairs.json
+          if-no-files-found: warn
           retention-days: 7
