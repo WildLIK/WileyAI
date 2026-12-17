@@ -1,7 +1,7 @@
 // Run only on a disposable Windows VM after a real NSIS install.
 import { _electron as electron } from "@playwright/test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join, resolve, dirname } from "node:path";
 import { cpus, tmpdir } from "node:os";
 import { spawn } from "node:child_process";
@@ -15,7 +15,7 @@ const root = resolve(work);
 const application = resolve(binary);
 const exeDirectory = dirname(application);
 const project = resolve(import.meta.dirname, "..");
-const unpacked = mode === "unpacked";
+const unpacked = mode === "unpacked" || mode === "unpacked-bench";
 assert.equal(application, unpacked
   ? join(project, "local", "releases", "win-unpacked", "WileyAI.exe")
   : join(root, "Установка Уайли", "WileyAI.exe"));
@@ -50,11 +50,17 @@ async function connection(app) {
   return async (route, method = "GET", data, binary = false) => {
     const headers = { Authorization: "Bearer " + token };
     if (data && !(data instanceof FormData)) headers["Content-Type"] = "application/json";
-    const response = await fetch(url + route, {
-      method, headers, body: data instanceof FormData ? data : JSON.stringify(data),
-      signal: AbortSignal.timeout(20000),
-    });
-    if (!response.ok) throw new Error(method + " " + route.split("?")[0] + " failed: " + response.status);
+    const label = method + " " + route.split("?")[0];
+    let response;
+    try {
+      response = await fetch(url + route, {
+        method, headers, body: data instanceof FormData ? data : JSON.stringify(data),
+        signal: AbortSignal.timeout(20000),
+      });
+    } catch (error) {
+      throw new Error(label + " failed: " + error.name, { cause: error });
+    }
+    if (!response.ok) throw new Error(label + " failed: " + response.status);
     return binary ? response.arrayBuffer() : response.json();
   };
 }
@@ -174,11 +180,13 @@ async function smoke() {
   }
 }
 
-async function speech(api) {
+async function speech(api, engine = "sapi") {
   const started = performance.now();
   const data = Buffer.from(await api("/voice/synthesize", "POST", {
-    text: "Wiley voice integration. This is a fixed local test sentence for speech synthesis.",
-    engine: "sapi", voice: "",
+    text: engine === "piper"
+      ? "Уайли проверяет голосовой отклик. Это короткая фраза для локальной озвучки."
+      : "Wiley voice integration. This is a fixed local test sentence for speech synthesis.",
+    engine, voice: engine === "piper" ? "dmitri" : "",
   }, true));
   assert.equal(data.subarray(0, 4).toString("ascii"), "RIFF");
   assert.ok(data.length > 44);
@@ -245,13 +253,67 @@ function cpuTicks() {
   return { total, idle };
 }
 
+async function voiceInstall(api, route, body) {
+  await api(route, "POST", body);
+  const end = performance.now() + 180000;
+  do {
+    const { job } = await api("/components");
+    if (job?.state === "done") return;
+    if (job?.state !== "running") throw new Error("Component job " + (job?.state || "missing"));
+    await new Promise((done) => setTimeout(done, 1000));
+  } while (performance.now() < end);
+  await api("/components/cancel", "POST");
+  throw new Error("Component job timed out");
+}
+
+async function preflightVoice() {
+  const data = await mkdtemp(join(root, "speech-reference-"));
+  let app = await launch(data, false);
+  let sapiError;
+  try {
+    await speech(await connection(app));
+    console.log("SAPI preflight returned WAV.");
+    return { engine: "sapi" };
+  } catch (error) {
+    if (!String(error.message).startsWith("POST /voice/synthesize failed:")) throw error;
+    sapiError = String(error.message);
+    console.warn("Installed SAPI unavailable: " + sapiError);
+  } finally {
+    await app.close();
+  }
+
+  app = await launch(data, false);
+  try {
+    await voiceInstall(await connection(app), "/components/piper/install");
+    await app.close();
+    app = await launch(data, false);
+    const api = await connection(app);
+    await voiceInstall(api, "/setup/voice/download", { model: "piper-dmitri" });
+    await speech(api, "piper");
+    console.log("Piper preflight returned WAV with the catalogued dmitri model.");
+    return { engine: "piper", assets: data, sapiError };
+  } catch (error) {
+    const blocked = sapiError + " | Piper: " + String(error.message);
+    console.warn("BLOCKED: installed speech probe: " + blocked);
+    return { blocked };
+  } finally {
+    await app.close();
+  }
+}
+
 async function bench() {
   assert.ok(Number.isInteger(pairs) && pairs >= 1 && pairs <= 60);
   const results = [];
+  const voice = await preflightVoice();
   for (let pair = 0; pair < pairs; pair++) {
     const block = {};
     for (const variant of pair % 2 ? ["rust", "python"] : ["python", "rust"]) {
       const data = await mkdtemp(join(root, "bench-"));
+      if (voice.assets) {
+        for (const relative of ["components/piper", "models/piper/dmitri"]) {
+          await cp(join(voice.assets, relative), join(data, relative), { recursive: true });
+        }
+      }
       const t0 = performance.now();
       const app = await launch(data, variant === "rust");
       try {
@@ -279,22 +341,16 @@ async function bench() {
         else assert.ok(tree.rust_images.every((image) => image === worker.toLowerCase()));
         assert.equal((await api("/notes" + scope.search)).length, 5);
         const voiceRows = [];
-        let voiceUnavailable = false;
-        try {
-          await speech(api);
-        } catch (error) {
-          if (!String(error.message).startsWith("POST /voice/synthesize failed:")) throw error;
-          voiceUnavailable = true;
-        }
-        if (!voiceUnavailable) {
+        if (!voice.blocked) {
+          await speech(api, voice.engine);
           for (let i = 0; i < 3; i++) {
-            const aloneMs = await speech(api);
-            const [concurrentMs, document] = await Promise.all([speech(api), turn(api, scope)]);
+            const aloneMs = await speech(api, voice.engine);
+            const [concurrentMs, document] = await Promise.all([speech(api, voice.engine), turn(api, scope)]);
             voiceRows.push({ aloneMs, concurrentMs, document });
           }
           assert.equal((await api("/notes" + scope.search)).length, 8);
         }
-        block[variant] = { startupMs, elapsedMs, systemBusy, tree, rows, voiceRows, voiceUnavailable, version: health.version };
+        block[variant] = { startupMs, elapsedMs, systemBusy, tree, rows, voiceRows, voiceUnavailable: Boolean(voice.blocked), version: health.version };
       } finally {
         await app.close();
       }
@@ -305,14 +361,16 @@ async function bench() {
       block.rust.voiceRows.map((row) => row.document.semanticDigest));
     results.push(block);
     await writeFile(join(root, "installed-pairs.json"), JSON.stringify({
-      cpu: cpus()[0]?.model, logical: cpus().length, revision: process.env.GITHUB_SHA, pairs: results,
+      cpu: cpus()[0]?.model, logical: cpus().length, revision: process.env.GITHUB_SHA,
+      voiceEngine: voice.engine, voiceBlocked: voice.blocked, sapiError: voice.sapiError, pairs: results,
     }, null, 2));
     console.log("Paired installed block %d/%d, Rust observed in block: %s", pair + 1, pairs, block.rust.tree.rust_images.length > 0);
   }
   assert.ok(results.some((block) => block.rust.tree.rust_images.length));
 }
 
-if (unpacked) {
+if (mode === "unpacked-bench") await bench();
+else if (unpacked) {
   await smoke();
   await closeDuringMcp();
 } else if (mode === "clean") await smoke();

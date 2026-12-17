@@ -26,13 +26,15 @@ def summarize(data):
             "tree_rss_mib": summary([run["tree"]["peak_rss_bytes"] / 2**20 for run in runs]),
             "tree_cpu_s": summary([run["tree"]["cpu_seconds"] for run in runs]),
             "turns_per_s": summary([5000 / run["elapsedMs"] for run in runs]),
-            "sapi_alone_ms": summary([voice["aloneMs"] for run in runs for voice in run["voiceRows"]]),
-            "sapi_concurrent_ms": summary([voice["concurrentMs"] for run in runs for voice in run["voiceRows"]]),
+            "speech_alone_ms": summary([voice["aloneMs"] for run in runs for voice in run["voiceRows"]]),
+            "speech_concurrent_ms": summary([voice["concurrentMs"] for run in runs for voice in run["voiceRows"]]),
             "concurrent_receipt_ms": summary([voice["document"]["receiptMs"] for run in runs for voice in run["voiceRows"]]),
             "blocks_with_native_child": sum(bool(run["tree"]["rust_images"]) for run in runs),
-            "blocks_without_sapi": sum(run["voiceUnavailable"] for run in runs),
+            "blocks_without_speech": sum(run["voiceUnavailable"] for run in runs),
         }
-    return {"revision": data["revision"], "pairs": len(blocks), "hardware": data["cpu"], "measurements": table}
+    return {"revision": data.get("revision"), "pairs": len(blocks), "hardware": data["cpu"],
+            "voice_engine": data.get("voiceEngine"), "voice_blocked": data.get("voiceBlocked"),
+            "sapi_preflight_error": data.get("sapiError"), "measurements": table}
 
 
 if __name__ == "__main__":
