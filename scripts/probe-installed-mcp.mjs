@@ -47,7 +47,7 @@ async function connection(app) {
     null, { timeout: 45000 });
   const { url, token } = await page.evaluate(() => window.wiley.connection());
   assert.equal(new URL(url).hostname, "127.0.0.1");
-  return async (route, method = "GET", data) => {
+  return async (route, method = "GET", data, binary = false) => {
     const headers = { Authorization: "Bearer " + token };
     if (data && !(data instanceof FormData)) headers["Content-Type"] = "application/json";
     const response = await fetch(url + route, {
@@ -55,7 +55,7 @@ async function connection(app) {
       signal: AbortSignal.timeout(20000),
     });
     if (!response.ok) throw new Error(method + " " + route.split("?")[0] + " failed: " + response.status);
-    return response.json();
+    return binary ? response.arrayBuffer() : response.json();
   };
 }
 
@@ -123,7 +123,8 @@ async function preservation(write) {
     assert.ok(JSON.stringify(await api("/notes")).includes(marker));
     const health = await api("/health");
     console.log("Installed version and preserved fixture:", health.version);
-    if (!write) {
+    if (write) assert.equal(health.version, "0.14.59");
+    else {
       const expected = JSON.parse(await readFile(join(project, "release-version.json"), "utf8"));
       assert.equal(health.version, expected.version);
       const built = JSON.parse(await readFile(join(exeDirectory, "resources", "build-info.json"), "utf8"));
@@ -173,6 +174,17 @@ async function smoke() {
   }
 }
 
+async function speech(api) {
+  const started = performance.now();
+  const data = Buffer.from(await api("/voice/synthesize", "POST", {
+    text: "Wiley voice integration. This is a fixed local test sentence for speech synthesis.",
+    engine: "sapi", voice: "",
+  }, true));
+  assert.equal(data.subarray(0, 4).toString("ascii"), "RIFF");
+  assert.ok(data.length > 44);
+  return performance.now() - started;
+}
+
 async function bench() {
   assert.ok(Number.isInteger(pairs) && pairs >= 1 && pairs <= 60);
   const results = [];
@@ -189,27 +201,45 @@ async function bench() {
         const scope = await docs(api);
         // Keep the idle window and the settings identical in both modes.
         await new Promise((done) => setTimeout(done, 1000));
-        const start = performance.now();
         const stop = await monitor(app.process().pid);
+        const start = performance.now();
         const rows = [];
-        let tree;
+        let tree, elapsedMs;
         try {
           for (let sample = 0; sample < 5; sample++) rows.push(await turn(api, scope));
+          elapsedMs = performance.now() - start;
         } finally {
           tree = await stop();
         }
-        const elapsedMs = performance.now() - start;
         assert.ok(tree.samples && tree.peak_rss_bytes);
         if (variant === "python") assert.deepEqual(tree.rust_images, []);
         else assert.ok(tree.rust_images.every((image) => image === worker.toLowerCase()));
         assert.equal((await api("/notes" + scope.search)).length, 5);
-        block[variant] = { startupMs, elapsedMs, tree, rows, version: health.version };
+        const voiceRows = [];
+        let voiceUnavailable = false;
+        try {
+          await speech(api);
+        } catch (error) {
+          if (!String(error.message).startsWith("POST /voice/synthesize failed:")) throw error;
+          voiceUnavailable = true;
+        }
+        if (!voiceUnavailable) {
+          for (let i = 0; i < 3; i++) {
+            const aloneMs = await speech(api);
+            const [concurrentMs, document] = await Promise.all([speech(api), turn(api, scope)]);
+            voiceRows.push({ aloneMs, concurrentMs, document });
+          }
+          assert.equal((await api("/notes" + scope.search)).length, 8);
+        }
+        block[variant] = { startupMs, elapsedMs, tree, rows, voiceRows, voiceUnavailable, version: health.version };
       } finally {
         await app.close();
       }
       await rm(data, { recursive: true, force: true, maxRetries: 5 });
     }
     assert.deepEqual(block.python.rows.map((row) => row.semanticDigest), block.rust.rows.map((row) => row.semanticDigest));
+    assert.deepEqual(block.python.voiceRows.map((row) => row.document.semanticDigest),
+      block.rust.voiceRows.map((row) => row.document.semanticDigest));
     results.push(block);
     await writeFile(join(root, "installed-pairs.json"), JSON.stringify({
       cpu: cpus()[0]?.model, logical: cpus().length, revision: process.env.GITHUB_SHA, pairs: results,

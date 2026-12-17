@@ -12,10 +12,8 @@ $probe = 'scripts/probe-installed-mcp.mjs'
 $python = '.venv/Scripts/python.exe'
 $version = (Get-Content 'release-version.json' -Raw | ConvertFrom-Json).version
 $candidate = (Resolve-Path -LiteralPath "local/releases/WileyAI-Setup-$version-x64.exe").Path
-$previousFile = 'WileyAI-Setup-0.14.60-x64.exe'
-$prior = Join-Path $root $previousFile
-$manifest = Join-Path $root 'wiley-update-v2.json'
-$baseLink = 'https://github.com/WildLIK/WileyAI/releases/download/v0.14.60'
+$prior = (Resolve-Path -LiteralPath 'local/n071-baseline/local/releases/WileyAI-Setup-0.14.59-x64.exe').Path
+$key = Join-Path $env:RUNNER_TEMP 'wileyai-n071-update-fixture.pem'
 if (Test-Path -LiteralPath $root) { throw 'Expected a fresh installation test directory.' }
 New-Item -ItemType Directory -Path $root | Out-Null
 
@@ -45,12 +43,6 @@ function Invoke-NsisUninstall {
     if ($remaining) { throw 'A process from the test installation survived uninstall.' }
 }
 
-# The old release is independently authenticated with the existing source trust
-# pin. The new installer comes from this workflow job and its exact source SHA.
-Invoke-WebRequest "$baseLink/$previousFile" -OutFile $prior -TimeoutSec 120 -MaximumRetryCount 2
-Invoke-WebRequest "$baseLink/wiley-update-v2.json" -OutFile $manifest -TimeoutSec 40 -MaximumRetryCount 2
-& $python scripts/verify-release-download.py --tag v0.14.60 --manifest $manifest $prior
-Assert-Exit 'Baseline signed manifest'
 try {
     Invoke-NsisInstall $candidate
     node $probe $application $root clean
@@ -63,7 +55,9 @@ node $probe $application $root seed
 Assert-Exit 'Initial fixture in real baseline installation'
 
 try {
-    Invoke-NsisInstall $candidate
+    $staged = & $python scripts/stage-ci-update.py $key --stage $candidate $install $root
+    Assert-Exit 'Signed update validation and staging'
+    Invoke-NsisInstall $staged
     & $python -c "import runpy,sys; from pathlib import Path; print('Checked installed files:',runpy.run_path('scripts/audit-release-assets.py')['windows_assets'](Path(sys.argv[1])))" $install
     Assert-Exit 'Installed worker checksum, notices and asset inventory'
     node $probe $application $root probe $Pairs

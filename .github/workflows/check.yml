@@ -143,12 +143,40 @@ jobs:
           version: '0.11.29'
       - run: uv sync --locked --extra dev
       - run: npm ci
+      - name: Generate the isolated update verification key
+        run: .venv/Scripts/python.exe scripts/stage-ci-update.py "${{ runner.temp }}/wileyai-n071-update-fixture.pem"
+      - uses: actions/checkout@v4
+        with:
+          ref: 54a5a0da93f2ed58dca937ea4e227c25ca5d2239
+          path: local/n071-baseline
+          persist-credentials: false
+      - name: Build the previous NSIS fixture
+        working-directory: local/n071-baseline
+        run: |
+          npm version --no-git-tag-version --ignore-scripts 0.14.59
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $release = Get-Content release-version.json -Raw | ConvertFrom-Json
+          $release.version = '0.14.59'
+          $release | ConvertTo-Json | Set-Content -Encoding utf8 release-version.json
+          npm ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run package:win
       - run: npm run package:win
       - run: ./scripts/test-installed-mcp.ps1
+      - name: Summarize installed measurements
+        if: always()
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'wileyai-installed-mcp'
+          $raw = Join-Path $root 'installed-pairs.json'
+          if (Test-Path -LiteralPath $raw) {
+            .venv/Scripts/python.exe scripts/performance/summarize-installed-mcp.py $raw (Join-Path $root 'installed-summary.json')
+          }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: installed-mcp-measurements
-          path: ${{ runner.temp }}/wileyai-installed-mcp/installed-pairs.json
+          path: |
+            ${{ runner.temp }}/wileyai-installed-mcp/installed-pairs.json
+            ${{ runner.temp }}/wileyai-installed-mcp/installed-summary.json
           if-no-files-found: warn
           retention-days: 7
