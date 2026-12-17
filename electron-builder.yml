@@ -30,6 +30,9 @@ extraResources:
     filter: ["**/*", "!**/__pycache__/**", "!**/*.pyc"]
   - from: scripts/probe-voice-conversion.py
     to: backend/scripts/probe-voice-conversion.py
+  - from: local/packaging/mcp-worker
+    to: backend/mcp-worker
+    filter: ["worker.json", "wiley-mcp-research.exe", "RUST-NOTICES.txt"]
   - from: local/packaging/requirements
     to: backend/requirements
   - from: local/packaging/python
@@ -49,6 +52,9 @@ win:
       arch: [x64]
   executableName: WileyAI
   signExecutable: false
+  # The signed installer manifest covers this exact worker and its descriptor.
+  # Preserve worker.json's SHA-256 if the outer distribution uses Authenticode.
+  signExts: ["!wiley-mcp-research.exe"]
 nsis:
   oneClick: false
   perMachine: false

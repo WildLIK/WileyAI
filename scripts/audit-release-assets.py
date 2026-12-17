@@ -54,13 +54,31 @@ def android_assets(apk):
 
 def windows_assets(folder):
     names = {path.relative_to(folder).as_posix() for path in folder.rglob("*") if path.is_file()}
+    backend = folder / "resources/backend"
+    worker = backend / "mcp-worker/wiley-mcp-research.exe"
+    info = json.loads((worker.parent / "worker.json").read_text(encoding="utf-8"))
+    application = json.loads((backend / "release-version.json").read_text(encoding="utf-8"))
+    if (info["schema"] != 1 or info["application"] != application["version"]
+            or info["bytes"] != worker.stat().st_size
+            or info["platform"] != "win32-x64" or info["protocol"] != "2026-07-28"
+            or hashlib.sha256(worker.read_bytes()).hexdigest() != info["sha256"]
+            or not (worker.parent / "RUST-NOTICES.txt").is_file()):
+        raise ValueError("Invalid packaged MCP worker, descriptor, or notices")
     ca_bundles = {"resources/runtime/python/Lib/site-packages/certifi/cacert.pem",
                   "resources/runtime/python/Lib/site-packages/pip/_vendor/certifi/cacert.pem"}
     for ca_bundle in names & ca_bundles:
         data = (folder / ca_bundle).read_bytes()
         if b"PRIVATE KEY" in data or b"-----BEGIN CERTIFICATE-----" not in data:
             raise ValueError("Invalid public CA bundle from certifi")
-    check_names(names - ca_bundles, set())
+    # This one .pth is Python startup metadata from the hash-locked PyWin32
+    # wheel. All other .pth files still go through the public asset checks.
+    pywin32 = "resources/runtime/python/Lib/site-packages/pywin32.pth"
+    if pywin32 in names:
+        lines = (folder / pywin32).read_text(encoding="ascii").splitlines()
+        if [line for line in lines if line and not line.startswith("#")] != [
+                "win32", r"win32\lib", "pythonwin", "import pywin32_bootstrap"]:
+            raise ValueError("Unexpected PyWin32 startup metadata")
+    check_names(names - ca_bundles - {pywin32}, set())
     probe = """
     const asar = require('@electron/asar'), crypto = require('node:crypto'), path = require('node:path');
     const file = process.argv[1], entries = asar.listPackage(file).map(p => p.replaceAll('\\\\', '/').replace(/^\\//,''));

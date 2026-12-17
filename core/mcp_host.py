@@ -11,11 +11,13 @@ from collections.abc import Awaitable, Callable
 import anyio
 from pydantic import BaseModel, ConfigDict
 
+from .mcp_packaged import verified_worker
 from .mcp_research_worker import Comparison, MatchRows, TOOL_NAME
 
 WORKER = Path(__file__).with_name("mcp_research_worker.py").resolve()
 PROTOCOL = "2026-07-28"
 _EXPERIMENT_FLAG = "WILEYAI_N07_RUST_MCP_SHA256"
+_INSTALLED_TRIAL_FLAG = "WILEYAI_PACKAGED_MCP_RUST"
 _RUST_WORKER = (Path(__file__).resolve().parents[1] / "experiments" / "rust-core"
                 / "mcp" / "target" / "release" / "wiley-mcp-research.exe")
 
@@ -37,6 +39,16 @@ class McpFailure(RuntimeError):
 
 class _WorkerDisconnected(McpFailure):
     """Transport failure outside an authorization check."""
+
+
+class _WorkerIncompatible(McpFailure):
+    """The worker rejected the protocol or advertised a different tool contract."""
+
+
+def _installed_trial():
+    return (os.name == "nt" and os.environ.get("WILEYAI_PACKAGED") == "1"
+            and os.environ.get("WILEYAI_TEST") == "1"
+            and os.environ.get(_INSTALLED_TRIAL_FLAG) == "1")
 
 
 def _experimental_command():
@@ -132,14 +144,14 @@ async def call(tool, arguments, fingerprint, authorize: Callable[[], Awaitable[N
                 await verify()
                 listing = await client.list_tools()
                 if client.protocol_version != PROTOCOL or listing.next_cursor or len(listing.tools) != 1:
-                    raise McpFailure("mcp_contract_changed")
+                    raise _WorkerIncompatible("mcp_contract_changed")
                 offered = listing.tools[0]
                 required = Arguments.model_json_schema()
                 required["title"] = "compareArguments"
                 required.pop("additionalProperties")  # The host still forbids extra arguments.
                 if (offered.name != TOOL_NAME or offered.input_schema != required
                         or offered.output_schema not in (None, Comparison.model_json_schema())):
-                    raise McpFailure("mcp_contract_changed")
+                    raise _WorkerIncompatible("mcp_contract_changed")
                 await verify()
                 result = await client.call_tool(tool, data.model_dump())
                 return validate_result(result, data.rows)
@@ -158,6 +170,16 @@ async def call(tool, arguments, fingerprint, authorize: Callable[[], Awaitable[N
         # Each context owns process reaping, including cancellation. A single
         # deadline covers both attempts, and only this read-only tool can fail over.
         with anyio.fail_after(10), open(os.devnull, "w") as stderr:
+            if _installed_trial():
+                with verified_worker(WORKER.parents[1], PROTOCOL) as installed:
+                    if installed is not None:
+                        try:
+                            return await exchange(*installed, stderr)
+                        except (_WorkerDisconnected, _WorkerIncompatible):
+                            # Verify and close native transport before
+                            # reconsidering access with the Python executor.
+                            pass
+                await authorize()
             experimental = _experimental_command()
             if experimental is not None:
                 try:

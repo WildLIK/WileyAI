@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { cp, mkdir, rm, writeFile, readFile } from "node:fs/promises";
 import { resolve, join, sep } from "node:path";
 import { createPublicKey, randomUUID } from "node:crypto";
+import { prepareMcpWorker } from "./prepare-mcp-worker.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const staging = join(root, "local", "packaging");
@@ -27,6 +28,7 @@ if (JSON.parse(await readFile(join(root, "package.json"), "utf8")).version !== v
 const gitCommit = run("git", ["rev-parse", "HEAD"], true);
 const gitDirty = Boolean(run("git", ["status", "--porcelain"], true));
 await mkdir(staging, { recursive: true });
+await prepareMcpWorker(staging, version);
 const updateKey = process.env.WILEYAI_UPDATE_PUBLIC_KEY || "";
 if (updateKey) {
   const parsed = createPublicKey({ key: Buffer.from(updateKey, "base64"), format: "der", type: "spki" });
