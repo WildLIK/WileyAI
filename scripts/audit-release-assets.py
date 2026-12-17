@@ -64,8 +64,11 @@ def windows_assets(folder):
             or hashlib.sha256(worker.read_bytes()).hexdigest() != info["sha256"]
             or not (worker.parent / "RUST-NOTICES.txt").is_file()):
         raise ValueError("Invalid packaged MCP worker, descriptor, or notices")
-    ca_bundles = {"resources/runtime/python/Lib/site-packages/certifi/cacert.pem",
-                  "resources/runtime/python/Lib/site-packages/pip/_vendor/certifi/cacert.pem"}
+    python = "resources/runtime/python/"
+    pip_paths = re.compile(r"(Lib/(ensurepip/|site-packages/pip(/|-.*\.dist-info/))|Scripts/pip[^/]*\.exe$)", re.I)
+    if any(pip_paths.match(name[len(python):]) for name in names if name.startswith(python)):
+        raise ValueError("Unexpected pip or ensurepip in the Windows runtime")
+    ca_bundles = {python + "Lib/site-packages/certifi/cacert.pem"}
     for ca_bundle in names & ca_bundles:
         data = (folder / ca_bundle).read_bytes()
         if b"PRIVATE KEY" in data or b"-----BEGIN CERTIFICATE-----" not in data:

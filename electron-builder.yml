@@ -37,7 +37,15 @@ extraResources:
     to: backend/requirements
   - from: local/packaging/python
     to: runtime/python
-    filter: ["**/*", "!**/__pycache__/**", "!**/*.pyc"]
+    # Optional components use the bundled uv, not portable Python's pip.
+    filter:
+      - "**/*"
+      - "!**/__pycache__/**"
+      - "!**/*.pyc"
+      - "!Lib/ensurepip{,/**}"
+      - "!Lib/site-packages/pip{,/**}"
+      - "!Lib/site-packages/pip-*.dist-info{,/**}"
+      - "!Scripts/pip*.exe"
   - from: local/packaging/tools
     to: runtime/tools
   - from: local/packaging/licenses
