@@ -74,6 +74,11 @@ public final class MainActivity extends Activity {
     private final PcGateway gateway = new PcGateway();
     private PcGateway.ScreenRead pcScreenRead;
     private android.app.AlertDialog pcScreenDialog;
+    private final Runnable pcScreenTimeout = () -> {
+        if (pcScreenRead == null) return;
+        closePcScreen();
+        note("Время запроса к компьютеру истекло.");
+    };
     private LocalChatController localChats;
     private boolean preferenceTyped;
     private MobileUi ui;
@@ -973,6 +978,7 @@ public final class MainActivity extends Activity {
         });
     }
     private void closePcScreen() {
+        pingHandler.removeCallbacks(pcScreenTimeout);
         if (pcScreenRead != null) pcScreenRead.cancel();
         pcScreenRead = null;
         if (pcScreenDialog != null) pcScreenDialog.dismiss();
@@ -988,6 +994,7 @@ public final class MainActivity extends Activity {
         closePcScreen();
         final PcGateway.ScreenRead operation = gateway.new ScreenRead();
         pcScreenRead = operation;
+        pingHandler.postDelayed(pcScreenTimeout, PcGateway.ScreenRead.TIMEOUT_MS);
         pcScreenDialog = ui.dialog().setTitle("Активное окно компьютера")
                 .setMessage("Запрашиваю имя и заголовок…")
                 .setNegativeButton("Отмена", (dialog, which) -> closePcScreen())
@@ -1016,6 +1023,7 @@ public final class MainActivity extends Activity {
         closePcScreen();
         final PcGateway.ScreenRead operation = gateway.new ScreenRead();
         pcScreenRead = operation;
+        pingHandler.postDelayed(pcScreenTimeout, PcGateway.ScreenRead.TIMEOUT_MS);
         pcScreenDialog = ui.dialog().setTitle("Продолжение чата с ПК").setMessage("Получаю предложенную сводку…")
                 .setNegativeButton("Отмена", (dialog, which) -> closePcScreen())
                 .setOnCancelListener(dialog -> closePcScreen()).show();

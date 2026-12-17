@@ -72,7 +72,7 @@ export function ScreenContextPanel({ onError, onClear, chatId }: { onError: (err
     try {
       apply(await request<Status>("/screen/grant", "POST", {
         mode,
-        excluded: excluded.split(/[\s,;]+/).filter(Boolean),
+        excluded: excluded.split(/[,;]+/).map(name => name.trim()).filter(Boolean),
       }));
     } catch (error) {
       onError(error);
@@ -126,7 +126,7 @@ export function ScreenContextPanel({ onError, onClear, chatId }: { onError: (err
   }}>
     <summary>Контекст экрана Windows</summary>
     <p className="help">Откройте сеанс или разрешите одно чтение. Нажмите кнопку чтения и переключитесь в нужное окно за три секунды. В чате можно спросить «Что написано в этом окне?» или «Помоги разобраться с этой ошибкой».</p>
-    <label>Исключить приложения
+    <label>Исключить приложения (имена файлов через запятую)
       <input value={excluded} onChange={(event) => setExcluded(event.target.value)} placeholder="например, manager.exe" maxLength={1024} />
     </label>
     <div className="button-row">

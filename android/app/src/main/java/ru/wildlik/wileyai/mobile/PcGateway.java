@@ -77,7 +77,8 @@ final class PcGateway {
     final class ScreenRead {
         private volatile boolean cancelled;
         private volatile HttpsURLConnection active;
-        private final long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(8);
+        static final long TIMEOUT_MS = 8_000;
+        private final long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MS);
 
         void cancel() {
             cancelled = true;
