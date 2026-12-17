@@ -71,6 +71,7 @@ import { CloudSpeechSettings } from "./voice/CloudSpeech";
 import { ChatGPTConnection } from "./ChatGPTConnection";
 import { CloudProviderGroups } from "./CloudProviderGroups";
 import { WindowTextPanel } from "./WindowTextPanel";
+import { ScreenContextPanel } from "./ScreenContextPanel";
 import { MobilePanel } from "./MobilePanel";
 import { OpenVoiceSettings } from "./voice/OpenVoice";
 import { usesOpenVoice, selectSpeechEngine } from "./voice/speechEngine";
@@ -263,6 +264,12 @@ export function App() {
   const [groupModel, setGroupModel] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [screenReply, setScreenReply] = useState("");
+  useEffect(() => {
+    if (!screenReply) return;
+    const timer = setTimeout(() => setScreenReply(""), 40_000);
+    return () => clearTimeout(timer);
+  }, [screenReply]);
   const [lastHeard, setLastHeard] = useState("");
   const [replyLimit, setReplyLimit] = useState("");
   const [messages, setMessages] = useState<Message[]>([]);
@@ -1454,6 +1461,11 @@ export function App() {
         (event) => {
           if (chatId !== activeChatRef.current) return;
           if (controller.signal.aborted) return;
+          if (event.type === "screen_preview") {
+            setScreenReply(event.text || "");
+            speech.cancel();
+            return;
+          }
           speech.event(event);
           if (event.type === "speech_result" && ["confirmed", "already_running", "process_started"].includes(event.action?.status || ""))
             options.onConfirmed?.();
@@ -2464,6 +2476,13 @@ export function App() {
             </button>
           </div>
         )}
+        {screenReply && <aside className="notice global-message" aria-label="Временный ответ об экране">
+          <pre style={{ whiteSpace: "pre-wrap", margin: 0 }}>{screenReply}</pre>
+          <button type="button" className="subtle" onClick={() => {
+            setScreenReply("");
+            void request("/screen/context", "DELETE").catch(fail);
+          }}>Очистить контекст</button>
+        </aside>}
         {notice && (
           <div className="notice global-message" role="status">
             {notice}
@@ -3810,7 +3829,10 @@ export function App() {
                     onChanged={refreshModels}
                     onError={fail}
                   />}
-                  {settingsSection === "brain" && <WindowTextPanel onError={fail} />}
+                  {settingsSection === "brain" && <>
+                    <ScreenContextPanel onError={fail} onClear={() => setScreenReply("")} chatId={activeChatId} />
+                    <WindowTextPanel onError={fail} />
+                  </>}
                 </div>
                 <div
                   id="settings-panel-speech"

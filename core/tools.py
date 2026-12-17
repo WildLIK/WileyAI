@@ -36,6 +36,7 @@ AGENT_TOOLS = {tool.id: tool for tool in (
     AgentTool("mcp.compare_document_matches", "mcp.bundled_document_comparison", "read", False),
     AgentTool("documents.compose", "documents.selected", "read", False),
     AgentTool("notes.create", "notes.current_space", "write", True),
+    AgentTool("windows.window.activate", "screen.confirmed_window", "write", True),
 )}
 
 

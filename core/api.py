@@ -38,6 +38,7 @@ from .memory_commands import MemoryCommands
 from .memory_automation import install as install_memory_automation
 from .memory_transfer import MAX_ENVELOPE_BYTES, MemoryTransfer
 from .window_text import install as install_window_text
+from . import screen_context
 from .models import ModelJobs
 from .storage import Store
 from .voice import Voice
@@ -443,10 +444,12 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
         except ValueError:
             return JSONResponse(status_code=400, content={"detail": "Некорректная длина запроса"})
         limit = BACKUP_MAX_BYTES + 1024 * 1024 if request.url.path == "/backups/preview" else 20 * 1024 * 1024
+        if request.url.path == "/screen/ocr":
+            limit = screen_context.screen_ocr.MAX_IMAGE
         if length > limit:
             return JSONResponse(status_code=413, content={"detail": "Превышен максимальный размер запроса"})
         response = await call_next(request)
-        if request.url.path.startswith(("/documents", "/mail/","/telegram/","/contacts","/home-assistant/","/plans/","/weather/", "/provider-groups", "/window-text/", "/backups/")):
+        if request.url.path.startswith(("/documents", "/mail/","/telegram/","/contacts","/home-assistant/","/plans/","/weather/", "/provider-groups", "/window-text/", "/backups/", "/screen/", "/device-context/")):
             response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -462,6 +465,8 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
     install_telegram(app,telegram,store)
     install_home_assistant(app,home,store)
     install_window_text(app, store, root)
+    screen = screen_context.install(app, mobile, store, root, monitor, paired_peer)
+    app.state.screen_context = screen
     service_validation = app.exception_handlers.get(RequestValidationError, request_validation_exception_handler)
 
     @app.exception_handler(RequestValidationError)
@@ -470,7 +475,7 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
             return JSONResponse({"detail": "Проверьте адрес HTTPS, модель, ключ и порядок групп."}, status_code=422)
         if request.url.path.startswith("/memory-transfer/"):
             return JSONResponse({"detail": "Неверные параметры пакета памяти."}, status_code=422)
-        if request.url.path.startswith("/window-text/"):
+        if request.url.path.startswith(("/window-text/", "/screen/", "/device-context/")):
             return JSONResponse({"detail": "Проверьте параметры окна и вопрос."}, status_code=422)
         return await service_validation(request, error)
 
@@ -507,6 +512,7 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
 
     @app.post("/mobile/stop")
     async def mobile_stop():
+        screen.clear_peers()
         return await mobile.stop()
 
     @app.post("/mobile/pairing")
@@ -517,6 +523,7 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
     def mobile_revoke(device_id: str):
         result = mobile.revoke(device_id)
         peer_memory.unpair(store, device_id)
+        screen.revoke_peer(device_id)
         return result
 
     @app.get("/background")
@@ -1993,6 +2000,20 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
         if memory_privacy.contains_secret(body.text):
             raise HTTPException(400, "В сообщении обнаружены учётные данные. Уберите их перед отправкой.")
         current = store.settings()
+        screen_mode = screen_context.screen_intent(body.text, current.name)
+        if screen_mode and not body.document_ids and not body.web_search and not body.full_document:
+            async def screen_reply():
+                try:
+                    if paired_peer(request):
+                        reply = "Запросите активное окно через связанный ПК в настройках телефона."
+                    else:
+                        reply = await screen.answer(screen_mode, request)
+                except (ValueError, HTTPException) as error:
+                    reply = str(error.detail if isinstance(error, HTTPException) else error)
+                yield event("screen_preview", text=reply)
+                yield event("done")
+            return StreamingResponse(screen_reply(), media_type="text/event-stream",
+                                     headers={"Cache-Control": "no-store"})
         if not current.llm_enabled:
             current = current.model_copy(update={"intent_gate": False, "semantic_commands": False,
                                                  "command_understanding": False, "plan_understanding": False,

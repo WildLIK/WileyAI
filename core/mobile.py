@@ -32,8 +32,8 @@ PRIVATE_NETWORKS = tuple(ipaddress.ip_network(item) for item in (
 MAX_REQUEST = 10 * 1024 * 1024 + 128 * 1024
 MOBILE_PORT = 48443
 ROUTES = {
-    "GET": (r"/conversations", r"/messages", r"/tasks", r"/notes"),
-    "POST": (r"/conversations", r"/chat", r"/chat/stop", r"/voice/transcribe", r"/voice/synthesize", r"/voice/stop", r"/tasks", r"/notes"),
+    "GET": (r"/conversations", r"/messages", r"/tasks", r"/notes", r"/device-context/capabilities"),
+    "POST": (r"/conversations", r"/chat", r"/chat/stop", r"/voice/transcribe", r"/voice/synthesize", r"/voice/stop", r"/tasks", r"/notes", r"/device-context/request", r"/device-context/handoff"),
     "PUT": (r"/tasks/[A-Za-z0-9_-]{1,64}", r"/notes/[A-Za-z0-9_-]{1,64}"),
     "DELETE": (r"/tasks/[A-Za-z0-9_-]{1,64}", r"/notes/[A-Za-z0-9_-]{1,64}"),
 }

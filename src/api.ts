@@ -505,16 +505,17 @@ async function authenticatedRequest(
 ) {
   const connection = readyConnection();
   const multipart = body instanceof FormData;
+  const binary = body instanceof Blob;
   const response = await fetch(connection.url + route, {
     method,
     headers: {
       Authorization: "Bearer " + connection.token,
-      ...(!multipart && body !== undefined
+      ...(binary ? { "Content-Type": body.type } : !multipart && body !== undefined
         ? { "Content-Type": "application/json" }
         : {}),
     },
     body:
-      body === undefined ? undefined : multipart ? body : JSON.stringify(body),
+      body === undefined ? undefined : multipart || binary ? body : JSON.stringify(body),
     signal,
   });
   if (!response.ok) throw await errorFrom(response);

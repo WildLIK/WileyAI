@@ -73,6 +73,88 @@ final class PcGateway {
             checked(c); return read(c.getInputStream(), 15 * 1024 * 1024);
         });
     }
+    /** One explicit observation. A challenge is consumed by at most one POST. */
+    final class ScreenRead {
+        private volatile boolean cancelled;
+        private volatile HttpsURLConnection active;
+        private final long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(8);
+
+        void cancel() {
+            cancelled = true;
+            HttpsURLConnection connection = active;
+            if (connection != null) connection.disconnect();
+        }
+
+        private JSONObject exchange(JSONObject config, String route, JSONObject payload) throws Exception {
+            return withConnection(config, route, payload == null ? "GET" : "POST", connection -> {
+                active = connection;
+                try {
+                    int left = (int) java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+                    if (cancelled || left <= 0) throw new ApiException("Запрос экрана отменён или истёк.");
+                    connection.setConnectTimeout(Math.min(left, 2500));
+                    connection.setReadTimeout(Math.min(left, 4000));
+                    if (payload != null) {
+                        byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
+                        connection.setDoOutput(true);
+                        connection.setRequestProperty("Content-Type", "application/json");
+                        connection.setFixedLengthStreamingMode(bytes.length);
+                        connection.connect();
+                        if (cancelled) throw new ApiException("Запрос экрана отменён.");
+                        try (OutputStream out = connection.getOutputStream()) { out.write(bytes); }
+                        catch (Exception exception) { throw new ApiException("Связь прервалась. Запрос не повторялся."); }
+                    }
+                    try {
+                        checked(connection);
+                        String answer = new String(read(connection.getInputStream(), 4096), StandardCharsets.UTF_8);
+                        if (cancelled || System.nanoTime() >= deadline) throw new ApiException("Запрос экрана отменён или истёк.");
+                        return new JSONObject(answer);
+                    } catch (ApiException exception) {
+                        throw exception;
+                    } catch (Exception exception) {
+                        if (payload != null) throw new ApiException("Связь прервалась. Запрос не повторялся.");
+                        throw exception;
+                    }
+                } finally {
+                    active = null;
+                }
+            });
+        }
+
+        private JSONObject capability(JSONObject config) throws Exception {
+            JSONObject offer = exchange(config, "/api/device-context/capabilities", null);
+            if (offer.optInt("version", -1) != 1
+                    || !"paired_lan_tls".equals(offer.optString("connection"))) {
+                throw new ApiException("Компьютер не поддерживает эту версию контекста экрана.");
+            }
+            return offer;
+        }
+
+        JSONObject handoff(JSONObject config) throws Exception {
+            String ticket = capability(config).optString("handoff_ticket", "");
+            if (!ticket.matches("[0-9a-f]{32}")) throw new ApiException("На ПК нет действующего предложения сводки.");
+            JSONObject value = exchange(config, "/api/device-context/handoff", new JSONObject().put("ticket", ticket));
+            String summary = value.optString("summary");
+            if (value.optInt("version", -1) != 1 || !value.optString("conversation_id").matches("[0-9a-f]{32}")
+                    || summary.isBlank() || summary.length() > 500) throw new ApiException("Компьютер вернул неизвестный формат сводки.");
+            return value;
+        }
+
+        String window(JSONObject config) throws Exception {
+            String ticket = capability(config).optString("ticket", "");
+            if (!ticket.matches("[0-9a-f]{32}")) {
+                throw new ApiException("На компьютере откройте сеанс экрана и разрешите доступ этому телефону.");
+            }
+            JSONObject value = exchange(config, "/api/device-context/request",
+                    new JSONObject().put("version", 1).put("capability", "screen.active_window").put("ticket", ticket));
+            String app = value.optString("app"), title = value.optString("title");
+            if (value.optInt("version", -1) != 1 || !"windows_foreground".equals(value.optString("source"))
+                    || app.isBlank() || app.length() > 120 || title.length() > 120) {
+                throw new ApiException("Компьютер вернул неизвестный формат контекста.");
+            }
+            return app + " · " + title;
+        }
+    }
+
     interface StreamListener {
         void delta(String value);
         void stage(String value);

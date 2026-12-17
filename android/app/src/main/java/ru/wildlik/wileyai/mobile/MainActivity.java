@@ -72,6 +72,8 @@ public final class MainActivity extends Activity {
     private String page = "chat", pcDraft = "", localTitle = "Новый чат";
     private SettingsRepository settings;
     private final PcGateway gateway = new PcGateway();
+    private PcGateway.ScreenRead pcScreenRead;
+    private android.app.AlertDialog pcScreenDialog;
     private LocalChatController localChats;
     private boolean preferenceTyped;
     private MobileUi ui;
@@ -258,7 +260,7 @@ public final class MainActivity extends Activity {
         if (permissionPanel != null) permissionPanel.refresh();
         if (page.equals("setup")) setupRefresh.run();
     }
-    @Override protected void onPause() { if(ui!=null)ui.pauseArt(true);DiagnosticLog.event(DiagnosticJournal.Event.APP_BACKGROUND,0);resumed = false;if(liveBar!=null)liveBar.stop();liveRequest.clear();if(mediaPanel!=null)mediaPanel.pause();if(headerLogo!=null)headerLogo.paused(true);if(brain!=null)brain.pauseLocal(); offlineSpeech.cancel(); systemSpeech.cancel(); gigaAmSpeech.cancel(); localLlm.cancel(); cloudChat.cancel();stopChatSpeech(); saveDraft(); discardRecording(); if (record != null) setRecordIcon(false); pingHandler.removeCallbacks(pingLoop); super.onPause(); }
+    @Override protected void onPause() { if(ui!=null)ui.pauseArt(true);DiagnosticLog.event(DiagnosticJournal.Event.APP_BACKGROUND,0);resumed = false;closePcScreen();if(liveBar!=null)liveBar.stop();liveRequest.clear();if(mediaPanel!=null)mediaPanel.pause();if(headerLogo!=null)headerLogo.paused(true);if(brain!=null)brain.pauseLocal(); offlineSpeech.cancel(); systemSpeech.cancel(); gigaAmSpeech.cancel(); localLlm.cancel(); cloudChat.cancel();stopChatSpeech(); saveDraft(); discardRecording(); if (record != null) setRecordIcon(false); pingHandler.removeCallbacks(pingLoop); super.onPause(); }
 
     @Override protected void onSaveInstanceState(Bundle state) { saveDraft(); super.onSaveInstanceState(state); }
     private void saveDraft() {
@@ -970,11 +972,92 @@ public final class MainActivity extends Activity {
             public boolean onPreDraw(){if(screen.getViewTreeObserver().isAlive())screen.getViewTreeObserver().removeOnPreDrawListener(this);if(root==screen)DiagnosticLog.event(DiagnosticJournal.Event.SCREEN_OPEN_MS,android.os.SystemClock.elapsedRealtime()-began);return true;}
         });
     }
+    private void closePcScreen() {
+        if (pcScreenRead != null) pcScreenRead.cancel();
+        pcScreenRead = null;
+        if (pcScreenDialog != null) pcScreenDialog.dismiss();
+        pcScreenDialog = null;
+    }
+
+    private void showPcScreen() {
+        final JSONObject selected = profile;
+        if (selected == null) {
+            note("Сначала подключите компьютер в настройках.");
+            return;
+        }
+        closePcScreen();
+        final PcGateway.ScreenRead operation = gateway.new ScreenRead();
+        pcScreenRead = operation;
+        pcScreenDialog = ui.dialog().setTitle("Активное окно компьютера")
+                .setMessage("Запрашиваю имя и заголовок…")
+                .setNegativeButton("Отмена", (dialog, which) -> closePcScreen())
+                .setOnCancelListener(dialog -> closePcScreen()).show();
+        background(() -> {
+            String result;
+            try { result = operation.window(selected); }
+            catch (Exception error) { result = error.getMessage(); }
+            String reply = result;
+            onUi(() -> {
+                if (pcScreenRead != operation || profile != selected || !resumed || destroyed) return;
+                closePcScreen();
+                pcScreenDialog = ui.dialog().setTitle("Активное окно компьютера").setMessage(reply)
+                        .setPositiveButton("Закрыть", null).show();
+                final android.app.AlertDialog displayed = pcScreenDialog;
+                displayed.getWindow().getDecorView().postDelayed(() -> {
+                    if (pcScreenDialog == displayed) closePcScreen();
+                }, 5_000);
+            });
+        });
+    }
+
+    private void receivePcHandoff() {
+        final JSONObject selected = profile;
+        if (selected == null) return;
+        closePcScreen();
+        final PcGateway.ScreenRead operation = gateway.new ScreenRead();
+        pcScreenRead = operation;
+        pcScreenDialog = ui.dialog().setTitle("Продолжение чата с ПК").setMessage("Получаю предложенную сводку…")
+                .setNegativeButton("Отмена", (dialog, which) -> closePcScreen())
+                .setOnCancelListener(dialog -> closePcScreen()).show();
+        background(() -> {
+            try {
+                JSONObject value = operation.handoff(selected);
+                String id = value.getString("conversation_id"), summary = value.getString("summary");
+                onUi(() -> {
+                    if (pcScreenRead != operation || profile != selected || !resumed || destroyed) return;
+                    closePcScreen();
+                    pcScreenDialog = ui.dialog().setTitle("Сводка от владельца ПК").setMessage(summary)
+                            .setNegativeButton("Закрыть", null)
+                            .setPositiveButton("В черновик чата", (dialog, which) -> {
+                                if (profile != selected || !resumed || !canNavigate()) return;
+                                localMode = false;
+                                phoneTarget = false;
+                                conversation = id;
+                                settings.preferences.edit().putString("chat", id).apply();
+                                showChat();
+                                if (composer != null) {
+                                    String old = composer.getText().toString();
+                                    composer.setText(old.isBlank() ? summary : old + "\n\n" + summary);
+                                }
+                            }).show();
+                });
+            } catch (Exception error) {
+                onUi(() -> {
+                    if (pcScreenRead != operation || profile != selected || !resumed || destroyed) return;
+                    closePcScreen();
+                    note(error.getMessage());
+                });
+            }
+        });
+    }
+
     private void renderPc(LinearLayout cards) {
         status = text(profile == null ? "Компьютер ещё не подключён" : "ПК сопряжён. Связь можно проверить ниже.", 16, ui.theme.accentText); cards.addView(status);
         if (profile == null) cards.addView(button("Подключить компьютер", () -> showPair("")));
         else {
             cards.addView(button("Проверить связь с ПК", this::checkPc));
+            cards.addView(button("Какое окно открыто на ПК", this::showPcScreen));
+            cards.addView(button("Получить сводку для продолжения чата", this::receivePcHandoff));
             cards.addView(button("Открыть чат ПК", () -> { localMode = false; phoneTarget = false; showChat(); }));
             LinearLayout connection = ui.disclosure(cards, "Управление подключением");
             connection.addView(button("Изменить адрес компьютера", this::editAddress));
@@ -1337,6 +1420,11 @@ public final class MainActivity extends Activity {
         MemoryCommand.Request memoryRequest=MemoryCommand.parse(value);
         if(memoryRequest!=null){handleMemoryCommand(memoryRequest);return;}
         if(MemoryCommand.ambiguousMutation(value)){note("Для изменения памяти скажите «запомни, что…» или «забудь, что…».");return;}
+        if (value.toLowerCase(Locale.ROOT).matches("(?:(?:вайли|уайли)[, !]+)?какое окно открыто на (?:компьютере|пк)[?.! ]*")) {
+            composer.setText("");
+            showPcScreen();
+            return;
+        }
         if(ScreenRequest.classify(value)!=ScreenRequest.Kind.NONE){
             composer.setText("");addMessage("user",value);
             ScreenDispatcher.dispatch(this,appCatalog,value,()->!destroyed&&resumed&&page.equals("chat"),reply->{addMessage("assistant",reply);note("Наблюдение не сохраняется в истории");if(readAloud)speakInChat(reply);});
