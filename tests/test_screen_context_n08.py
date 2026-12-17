@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import struct
+import threading
 from types import SimpleNamespace
 
 import httpx
@@ -179,7 +180,7 @@ def test_ocr_is_bounded_and_revocation_cancels_worker(tmp_path, screen, monkeypa
     asyncio.run(scenario())
 
 
-def test_paired_allowlist_challenge_replay_and_contact_scope(tmp_path, screen):
+def test_paired_allowlist_challenge_replay_and_contact_scope(tmp_path, screen, monkeypatch):
     async def scenario():
         core = create_app(tmp_path, LOCAL)
         mobile = core.state.screen_context.mobile
@@ -204,6 +205,25 @@ def test_paired_allowlist_challenge_replay_and_contact_scope(tmp_path, screen):
             assert successful.json()["title"] == REFERENCE.title and successful.json()["app"] == "sample.exe"
             assert set(successful.json()) == {"version","source","app","title","expires_in"}
             assert (await phone.post(route + "/request", json=body)).status_code == 409
+            offered = (await phone.get(route + "/capabilities")).json()
+            accepted, finish = threading.Event(), threading.Event()
+
+            def read_in_progress(*_args):
+                accepted.set()
+                assert finish.wait(3)
+                return "sample.exe"
+
+            monkeypatch.setattr(screen_windows, "application", read_in_progress)
+            pending = asyncio.create_task(phone.post(route + "/request", json=body | {"ticket":offered["ticket"]}))
+            try:
+                assert await asyncio.to_thread(accepted.wait, 1)
+                await owner.post("/screen/peer", json={"device":PEER,"enabled":False})
+                cancelled = await asyncio.wait_for(pending, 1)
+                assert cancelled.status_code == 409 and REFERENCE.title not in cancelled.text
+            finally:
+                finish.set()
+
+            await owner.post("/screen/peer", json={"device":PEER,"enabled":True})
             fresh = (await phone.get(route + "/capabilities")).json()
             await owner.delete("/mobile/devices/" + PEER)
             assert (await phone.post(route + "/request", json=body | {"ticket":fresh["ticket"]})).status_code == 401

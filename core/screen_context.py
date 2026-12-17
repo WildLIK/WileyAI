@@ -105,6 +105,7 @@ class ScreenContext:
         self.snapshot = None
         self.timer = None
         self.operation = None
+        self.operation_peer = None
         self.peers = {}
         self.challenges = {}
         self.activation = None
@@ -152,7 +153,7 @@ class ScreenContext:
 
     def _voice_busy(self):
         with self.monitor.lock:
-            return any(key.startswith(("stt:", "tts:", "brain:")) for key in self.monitor.active)
+            return any(key.startswith(("stt:", "tts:", "cloud_tts:", "brain:")) for key in self.monitor.active)
 
     def _admit(self):
         self._enabled()
@@ -163,10 +164,11 @@ class ScreenContext:
         if psutil.virtual_memory().available < 256 * 1024**2:
             raise HTTPException(503, "Мало свободной памяти для обработки экрана.")
 
-    async def _owned(self, action, request, timeout, *, upload_complete=None, yield_to_voice=False):
+    async def _owned(self, action, request, timeout, *, upload_complete=None, yield_to_voice=False, peer=None):
         self._admit()
         task = asyncio.create_task(action())
         self.operation = task
+        self.operation_peer = peer
 
         async def watch():
             while not task.done():
@@ -189,7 +191,7 @@ class ScreenContext:
         finally:
             watcher.cancel()
             if self.operation is task:
-                self.operation = None
+                self.operation = self.operation_peer = None
 
     async def capture(self, request, *, delay=3):
         async def read():
@@ -336,8 +338,7 @@ class ScreenContext:
     def configure_peer(self, body):
         if not self._known(body.device):
             raise HTTPException(404, "Устройство не сопряжено.")
-        self.peers.pop(body.device, None)
-        self.challenges.pop(body.device, None)
+        self._withdraw_screen_peer(body.device)
         if body.enabled:
             if self.mode != "session":
                 raise ValueError("Для телефона сначала откройте сеанс доступа к экрану.")
@@ -346,14 +347,21 @@ class ScreenContext:
         return self.status()
 
     def clear_peers(self):
+        if self.operation_peer:
+            self._withdraw_screen_peer(self.operation_peer)
         self.peers.clear()
         self.challenges.clear()
         for device in tuple(self.handoffs):
             self._clear_handoff(device)
 
-    def revoke_peer(self, device):
+    def _withdraw_screen_peer(self, device):
         self.peers.pop(device, None)
         self.challenges.pop(device, None)
+        if self.operation_peer == device and self.operation:
+            self.operation.cancel()
+
+    def revoke_peer(self, device):
+        self._withdraw_screen_peer(device)
         self._clear_handoff(device)
 
     def _clear_handoff(self, device):
@@ -415,7 +423,7 @@ class ScreenContext:
             if not self._peer_granted(device) or screen_windows.foreground() != reference:
                 raise HTTPException(409, "Разрешение отозвано или окно изменилось.")
             return {"version":1,"source":"windows_foreground","app":name,"title":reference.title,"expires_in":5}
-        return await self._owned(read, request, 2)
+        return await self._owned(read, request, 2, yield_to_voice=True, peer=device)
 
 
 def install(app, mobile, store, root, monitor, paired_peer):
