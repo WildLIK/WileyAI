@@ -106,7 +106,7 @@ jobs:
       - run: npm ci
       - run: npx playwright install chromium
       - run: cargo test --locked --manifest-path experiments/rust-core/mcp/Cargo.toml
-      - run: cargo build --release --locked --manifest-path experiments/rust-core/mcp/Cargo.toml
+      - run: cargo rustc --release --locked --manifest-path experiments/rust-core/mcp/Cargo.toml -- -C target-feature=+crt-static
       - id: windows-check
         run: npm run check
       - run: npm run test:desktop

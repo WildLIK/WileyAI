@@ -10,7 +10,9 @@ const manifest = join(cargo, "Cargo.toml");
 const target = "x86_64-pc-windows-msvc";
 
 export async function prepareMcpWorker(staging, application) {
-  execFileSync("cargo", ["build", "--release", "--locked", "--target", target, "--manifest-path", manifest], {
+  // Use the Windows system DLLs without a separately installed VC runtime.
+  execFileSync("cargo", ["rustc", "--release", "--locked", "--target", target,
+    "--manifest-path", manifest, "--", "-C", "target-feature=+crt-static"], {
     cwd: root,
     stdio: "inherit",
     windowsHide: true,
