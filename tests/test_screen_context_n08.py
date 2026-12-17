@@ -51,6 +51,14 @@ def screen(monkeypatch):
 
 
 def test_read_requires_grant_and_expires_without_persisting_chat(tmp_path, screen, monkeypatch):
+    desktop = 900001
+    desktop_window = window_text.WindowRef(8, desktop, 1, "WileyAI")
+    monkeypatch.setenv("WILEYAI_DESKTOP_PID", str(desktop))
+    monkeypatch.setattr(screen_windows, "psutil", SimpleNamespace(
+        Process=lambda: SimpleNamespace(parents=lambda: [SimpleNamespace(pid=desktop - 1), SimpleNamespace(pid=desktop)]),
+        Error=OSError,
+    ))
+    assert desktop in screen_windows.own_processes()
     calls = []
 
     async def local(settings, root):
@@ -70,6 +78,8 @@ def test_read_requires_grant_and_expires_without_persisting_chat(tmp_path, scree
         result = client.post("/screen/read").json()
         assert result["source"] == "uia" and result["elements"][0]["state"] == "On"
         assert client.post("/screen/read").status_code == 403
+        screen.focused = desktop_window.handle
+        screen.active = desktop_window
         raw = client.post("/chat", json={"text":"Что написано в этом окне?"}).text
         assert CONTENT in raw and "screen_preview" in raw
         assert client.get("/messages").json() == []

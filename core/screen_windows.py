@@ -137,7 +137,16 @@ def foreground():
 
 
 def own_processes():
-    return {os.getpid(), os.getppid()}
+    own = {os.getpid(), os.getppid()}
+    try:
+        # Electron starts Core through the Windows process guard. Its PID is
+        # supplied at launch and must belong to this process's ancestry.
+        desktop = int(os.environ.get("WILEYAI_DESKTOP_PID", "0"))
+        if desktop > 0 and desktop not in own and any(parent.pid == desktop for parent in psutil.Process().parents()):
+            own.add(desktop)
+    except (ValueError, OSError, psutil.Error):
+        pass
+    return own
 
 
 def application(reference, excluded=()):
