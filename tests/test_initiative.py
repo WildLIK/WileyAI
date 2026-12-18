@@ -61,6 +61,12 @@ def test_defaults_due_relevance_atomic_decisions_and_revision(stand):
         assert first["expiry"] > first["created"]
         assert client.post("/initiative/presentation").json()["id"] == first["id"]
         assert client.post("/initiative/presentation").json() is None
+        assert client.put("/initiative", json=policy(feature, snooze_until=int(state.moment.timestamp()) + 3600)).status_code == 200
+        assert not client.get("/initiative").json()["events"]
+        assert client.put("/initiative", json=policy(feature, snooze_until=0)).status_code == 200
+        [restored] = client.get("/initiative").json()["events"]
+        assert restored["id"] == first["id"]
+        assert client.post("/initiative/presentation").json() is None
 
         route = "/tasks/" + created["id"] + "?revision=" + str(created["revision"])
         edited = client.put(route, json={"title":"Другой срок", "due":(state.moment + timedelta(days=1)).isoformat()})

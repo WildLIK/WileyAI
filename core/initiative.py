@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import time
+import uuid
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -117,7 +118,9 @@ class Initiative:
         self.digest = None
         self.peer_seen = {}
         self.screen_until = 0
+        self.screen_key = ""
         self.screen_gate = 0
+        self.suspended = False
         self.screen_window = None
         self.screen_worker = None
         self.screen_probe = None
@@ -160,9 +163,8 @@ class Initiative:
             db.execute("INSERT OR REPLACE INTO initiative_config VALUES(1,?)", (updated.model_dump_json(),))
             db.execute("""DELETE FROM initiative_revoked_memory WHERE id NOT IN
                 (SELECT value FROM initiative_config, json_each(body,'$.memory_ids'))""")
-            # The next decision reads current sources and interests. Pending cards
-            # from an older policy must not survive as cached recommendations.
-            db.execute("UPDATE initiative_event SET state='withdrawn' WHERE state='open'")
+            # The inbox revalidates the live source, policy and reference at delivery.
+            # A pause preserves pending events and their original deduplication keys.
         self.policy = updated
         self.next_tick = 0
         self.stop_screen()
@@ -221,14 +223,15 @@ class Initiative:
         return {key: row[key] for key in ("id", "category", "source", "created", "expiry", "title", "detail")} | {
             "reason": REASONS[row["category"]], "next": NEXT[row["category"]],
             "url": row["reference"] if row["category"] == "feed" else "",
+            "article_id": hashlib.sha256(row["reference"].encode()).hexdigest() if row["category"] == "feed" else "",
             "reactions": ["accepted", "dismissed", "snoozed"],
         }
 
     def _relevant(self, db, row, policy):
         category = row["category"]
         if category == "task":
-            task = db.execute("SELECT id,due FROM tasks WHERE id=? AND done=0 AND scope_id=''", (row["reference"],)).fetchone()
-            return bool(task and signature("task", task["id"], task["due"]) == row["id"])
+            task = db.execute("SELECT id,due,revision FROM tasks WHERE id=? AND done=0 AND scope_id=''", (row["reference"],)).fetchone()
+            return bool(task and signature("task", task["id"], task["due"], task["revision"]) == row["id"])
         if category == "feed":
             if row["source"] not in policy.source_ids:
                 return False
@@ -240,7 +243,7 @@ class Initiative:
         if category == "digest":
             return row["reference"] == self.digest_context(db, policy)
         if category == "screen":
-            return self.monotonic() < self.screen_until
+            return self.monotonic() < self.screen_until and row["reference"] == self.screen_key
         if category == "peer":
             return row["peer"] in policy.peers and any(item["id"] == row["peer"] for item in self.mobile.devices)
         return True
@@ -324,14 +327,17 @@ class Initiative:
         return self.user_busy() or psutil.virtual_memory().available < 512 * 1024**2
 
     def tick(self):
+        if self.suspended or self.worker and not self.worker.done() or self.screen_worker and not self.screen_worker.done():
+            return
         if self.screen_window is not None and self.screen_probe:
             now = self.monotonic()
             if now >= self.screen_until:
                 self.stop_screen()
-            elif now >= self.screen_gate and not (self.screen_worker and not self.screen_worker.done()) and not self.resource_busy():
+            elif now >= self.screen_gate and not self.resource_busy():
                 self.screen_gate = now + 30
                 self.screen_worker = asyncio.create_task(self._check_screen(self.screen_window))
-        if self.policy.mode == "off" or self.monotonic() < self.next_tick or self.worker and not self.worker.done():
+                return
+        if self.policy.mode == "off" or self.monotonic() < self.next_tick:
             return
         self.next_tick = self.monotonic() + 60
         self.worker = asyncio.create_task(self._run(self.policy))
@@ -363,11 +369,11 @@ class Initiative:
             db.execute("""DELETE FROM initiative_event WHERE id IN (SELECT id FROM initiative_event
                 ORDER BY CASE WHEN state='open' AND expiry>? THEN 0 ELSE 1 END,created DESC,id LIMIT -1 OFFSET 512)""", (stamp,))
             if self._allowed(policy, moment, "task"):
-                for task in db.execute("""SELECT id,title,due FROM tasks WHERE scope_id='' AND done=0 AND kind='todo'
+                for task in db.execute("""SELECT id,title,due,revision FROM tasks WHERE scope_id='' AND done=0 AND kind='todo'
                     AND due BETWEEN ? AND ? ORDER BY due,id LIMIT 16""",
                         ((moment - timedelta(hours=6)).isoformat(), (moment + timedelta(hours=2)).isoformat())):
                     due = datetime.fromisoformat(task["due"])
-                    self._emit(db, "task", signature("task", task["id"], task["due"]), source="Личные задачи",
+                    self._emit(db, "task", signature("task", task["id"], task["due"], task["revision"]), source="Личные задачи",
                                moment=moment, expiry=due + timedelta(hours=8), title=task["title"],
                                detail="Срок " + due.astimezone(ZoneInfo(policy.timezone)).strftime("%d.%m %H:%M (%Z)"),
                                reference=task["id"])
@@ -519,10 +525,12 @@ class Initiative:
             raise HTTPException(403, "Разрешите категорию экрана в расширенном режиме")
         self.stop_screen()
         self.screen_until = self.monotonic() + 120
+        self.screen_key = uuid.uuid4().hex
         self.screen_gate = 0
 
     def stop_screen(self):
         self.screen_until = 0
+        self.screen_key = ""
         self.screen_window = None
         if self.screen_worker and not self.screen_worker.done() and self.screen_worker is not asyncio.current_task():
             self.screen_worker.cancel()
@@ -554,9 +562,10 @@ class Initiative:
         moment = self.now()
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            self._emit(db, "screen", signature("screen", self.screen_until), source="Разрешённое чтение UI Automation",
+            key = self.screen_key
+            self._emit(db, "screen", key, source="Разрешённое чтение UI Automation",
                        moment=moment, expiry=moment + timedelta(seconds=min(120, self.screen_until - self.monotonic())),
-                       title="В прочитанном окне есть признак ошибки")
+                       reference=key, title="В прочитанном окне есть признак ошибки")
 
 
 def chat_intent(text, name):

@@ -923,9 +923,10 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
         if chat_lock.locked():
             raise HTTPException(409, "Дождитесь ответа или остановите генерацию перед восстановлением")
         async with chat_lock:
-            await initiative.close()
-            operation = asyncio.create_task(asyncio.to_thread(backups.restore, body.ticket, body.connections, body.aliases))
+            initiative.suspended = True
             try:
+                await initiative.close()
+                operation = asyncio.create_task(asyncio.to_thread(backups.restore, body.ticket, body.connections, body.aliases))
                 try:
                     return await asyncio.shield(operation)
                 except asyncio.CancelledError:
@@ -935,6 +936,7 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
                 raise ValueError("Не удалось записать восстановленные данные. Изменения отменены; проверьте доступ к диску и свободное место") from error
 
             finally:
+                initiative.suspended = False
                 with store.db() as db:
                     initiative.policy = initiative.read_policy(db)
 
@@ -1523,6 +1525,16 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
         if item is None:
             raise HTTPException(404, "Сценарий не найден")
         return manager.check(item)
+
+    @app.post("/digest/items/{item_id}/open")
+    async def open_digest_source(item_id: str):
+        with store.db() as db:
+            row = db.execute("""SELECT i.url,i.title FROM news_item i JOIN news_source s ON s.id=i.source
+                WHERE i.id=? ORDER BY s.id LIMIT 1""", (item_id,)).fetchone()
+        url = websearch.public_url(row["url"]) if row else None
+        if not url:
+            raise HTTPException(404, "Публикация удалена или её адрес недопустим")
+        return {"text": await asyncio.to_thread(open_tools.execute, commands.Command("url", url, row["title"]))}
 
     @app.post("/web/open-source")
     async def open_web_source(body: WebSourceBody, conversation_id: str | None = None):

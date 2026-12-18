@@ -126,7 +126,7 @@ final class PcGateway {
         }
 
         JSONArray initiative(JSONObject config) throws Exception {
-            JSONArray items = exchange(config, "/api/initiative", null, 24 * 1024).getJSONArray("events");
+            JSONArray items = exchange(config, "/api/initiative", null, 96 * 1024).getJSONArray("events");
             if (items.length() > 10) throw new ApiException("Слишком много предложений.");
             return items;
         }

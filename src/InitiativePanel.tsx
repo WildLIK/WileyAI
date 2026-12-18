@@ -15,7 +15,7 @@ type Policy = {
 };
 type Proposal = {
   id: string; category: Category; reason: string; source: string; title: string; detail: string;
-  next: string; expiry: number; url: string;
+  next: string; expiry: number; url: string; article_id: string;
 };
 type Status = {
   policy: Policy; events: Proposal[]; quiet: boolean; screen_seconds: number;
@@ -226,6 +226,12 @@ export function InitiativePanel({ idle, proposed }: { idle: boolean; proposed?: 
         <p>{item.reason}. {item.next}</p>
         <small>{item.url || item.source} · До {new Date(item.expiry * 1000).toLocaleString()}</small>
         {item.detail && <p style={{ whiteSpace: "pre-line" }}>{item.detail}</p>}
+        {!!item.article_id && <button className="source-link" type="button" onClick={() => {
+          if (!window.confirm("Открыть первоисточник в браузере?")) return;
+          void request<{ text: string }>("/digest/items/" + item.article_id + "/open", "POST")
+            .then(result => setMessage(result.text))
+            .catch(reason => setError(reason instanceof Error ? reason.message : String(reason)));
+        }}>Открыть первоисточник</button>}
         <div className="button-row">
           {([["accepted", "Принять"], ["dismissed", "Отклонить"], ["snoozed", "Отложить"]] as const).map(([action, label]) =>
             <button type="button" key={action} disabled={working} className="subtle"

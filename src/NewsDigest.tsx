@@ -36,7 +36,7 @@ export function NewsDigest() {
     setBusy(true);setError("");
     try {
       const result=await request<Digest>(path,method,body);
-      if(ticket===generation.current){setData(result); if(path==="/digest/sources")setUrl("");}
+      if(ticket===generation.current && !path.endsWith("/open")){setData(result); if(path==="/digest/sources")setUrl("");}
     } catch(e) {if(ticket===generation.current)setError(e instanceof Error?e.message:String(e));}
     finally {if(ticket===generation.current)setBusy(false);}
   }
@@ -69,7 +69,10 @@ export function NewsDigest() {
     {!busy && !visible.length && <p>Публикаций пока нет.</p>}
     {visible.slice(0,100).map(s=><details key={s.id}><summary>{s.title}</summary>
       <small>{s.published ? new Date(s.published).toLocaleString() : "Источник не указал дату"} · {s.category}</small>
-      {s.summary && <p>{s.summary}</p>}<p>{s.url}</p>
+      {s.summary && <p>{s.summary}</p>}
+      <p>{s.url}</p><button className="source-link" type="button" disabled={busy} onClick={() => {
+        if (window.confirm("Открыть первоисточник в браузере?")) void perform("/digest/items/" + s.id + "/open", "POST");
+      }}>Открыть первоисточник</button>
     </details>)}
   </details>;
 }
