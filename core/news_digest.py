@@ -80,16 +80,24 @@ def init(db):
     db.execute("""CREATE TABLE IF NOT EXISTS news_item(source TEXT,id TEXT,title TEXT,url TEXT,published TEXT,summary TEXT,
                PRIMARY KEY(source,id))""")
     db.execute("CREATE INDEX IF NOT EXISTS news_recent ON news_item(published DESC)")
+    if "fetched" not in {row["name"] for row in db.execute("PRAGMA table_info(news_source)")}:
+        db.execute("ALTER TABLE news_source ADD COLUMN fetched TEXT")
+        db.execute("UPDATE news_source SET fetched=checked WHERE error=0")
 
 
 def attach(app,store):
     guard=asyncio.Lock()
-    def snapshot():
+    with store.db() as db:
+        init(db)
+
+    def snapshot(source_ids=None):
         with store.db() as db:
-            init(db)
-            sources=[dict(r) for r in db.execute("SELECT * FROM news_source ORDER BY category,url")]
-            articles=[dict(r) for r in db.execute("""SELECT i.*,s.category FROM news_item i JOIN news_source s ON i.source=s.id
-                ORDER BY i.published IS NULL,i.published DESC,i.id,s.id LIMIT 400""")]
+            ids = tuple(source_ids or ())
+            placeholders = ",".join("?" for _ in ids)
+            where = f" WHERE s.id IN ({placeholders})" if source_ids is not None else ""
+            sources=[dict(r) for r in db.execute("SELECT * FROM news_source s" + where + " ORDER BY category,url", ids)]
+            articles=[dict(r) for r in db.execute("""SELECT i.*,s.category FROM news_item i JOIN news_source s ON i.source=s.id"""
+                + where + " ORDER BY i.published IS NULL,i.published DESC,i.id,s.id LIMIT 400", ids)]
         seen=set()
         unique=[]
         for row in articles:
@@ -126,19 +134,21 @@ def attach(app,store):
             db.execute("DELETE FROM news_source WHERE id=?",(source_id,))
         return snapshot()
 
-    @app.post("/digest/refresh")
-    async def refresh(after_hour: int | None = Query(default=None,ge=0,le=23)):
+    async def refresh(*, after_hour=None, source_ids=None, automatic=False):
         if guard.locked():
             raise ValueError("Обновление уже выполняется")
         async with guard:
-            sources=(await asyncio.to_thread(snapshot))["sources"]
+            sources=(await asyncio.to_thread(snapshot, source_ids))["sources"]
+            transferred = 0
+            dns_mode = store.settings().web_dns
             for source in sources:
                 today=datetime.now().astimezone()
                 if after_hour is not None and (today.hour<after_hour or (source["checked"] and
                         datetime.fromisoformat(source["checked"]).astimezone().date()==today.date())):
                     continue
                 try:
-                    origin,_,_,raw=await webfetch.read(source["url"],ACCEPT,512*1024,store.settings().web_dns)
+                    origin,_,_,raw=await webfetch.read(source["url"],ACCEPT,512*1024,dns_mode)
+                    transferred += len(raw)
                     items=await asyncio.to_thread(parse,raw,origin)
                     failed=False
                 except ValueError:
@@ -151,6 +161,14 @@ def attach(app,store):
                                    [(source["id"],*row) for row in items])
                     db.execute("""DELETE FROM news_item WHERE source=? AND id NOT IN
                         (SELECT id FROM news_item WHERE source=? ORDER BY published DESC,rowid DESC LIMIT 200)""",(source["id"],source["id"]))
-                    db.execute("UPDATE news_source SET checked=?,error=? WHERE id=?",
-                               (datetime.now(timezone.utc).isoformat(),int(failed),source["id"]))
-        return await asyncio.to_thread(snapshot)
+                    stamp = datetime.now(timezone.utc).isoformat()
+                    db.execute("UPDATE news_source SET checked=?,error=?,fetched=CASE WHEN ?=0 THEN ? ELSE fetched END WHERE id=?",
+                               (stamp,int(failed),int(failed),stamp,source["id"]))
+        result = await asyncio.to_thread(snapshot, source_ids)
+        return result | {"bytes": transferred} if automatic else result
+
+    @app.post("/digest/refresh")
+    async def refresh_from_ui(after_hour: int | None = Query(default=None,ge=0,le=23)):
+        return await refresh(after_hour=after_hour)
+
+    return refresh

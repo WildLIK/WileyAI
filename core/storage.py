@@ -24,6 +24,10 @@ from .mail_drafts import migrate as migrate_mail
 from .contacts import migrate as migrate_contacts
 
 
+class TaskConflict(ValueError):
+    """The task changed after the caller received its snapshot."""
+
+
 def migrate_research(db):
     db.execute("""CREATE TABLE IF NOT EXISTS research_runs(
         id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, scope_id TEXT NOT NULL,
@@ -111,6 +115,8 @@ class Store:
             task_cols = {row["name"] for row in db.execute("PRAGMA table_info(tasks)")}
             if "recurrence" not in task_cols:
                 db.execute("ALTER TABLE tasks ADD COLUMN recurrence TEXT")
+            if "revision" not in task_cols:
+                db.execute("ALTER TABLE tasks ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
             if "scheduled_for" not in {row["name"] for row in db.execute("PRAGMA table_info(notifications)")}:
                 db.execute("ALTER TABLE notifications ADD COLUMN scheduled_for TEXT")
                 if "due" in task_cols:
@@ -615,9 +621,13 @@ class Store:
             memory.forget(db, self.scope_id, now(), item_id)
         self.purge_memory_vectors()
 
-    def remove(self, table: str, item_id: str, *, expected: dict | None = None):
+    def remove(self, table: str, item_id: str, *, expected: dict | None = None, expected_revision: int | None = None):
         if table not in {"memories", "aliases", "documents", "tasks", "notes"}:
             raise ValueError("Unknown table")
+        if expected_revision is not None:
+            if table != "tasks":
+                raise ValueError("Проверка редакции доступна только для задач")
+            expected = {**(expected or {}), "revision": expected_revision}
         if table == "memories":
             if expected is not None:
                 raise ValueError("Проверка состояния доступна только для задач")
@@ -641,7 +651,7 @@ class Store:
             raise ValueError("Чат уже удалён или перемещён. Повторите поиск в текущем пространстве.")
         row = db.execute("SELECT * FROM tasks WHERE id=? AND scope_id=?", (item_id, self.scope_id)).fetchone()
         if not row or any(row[key] != value for key, value in expected.items()):
-            raise ValueError("Запись изменилась или удалена после выбора. Повторите поиск: ничего не изменено.")
+            raise TaskConflict("Запись изменилась или удалена после выбора. Повторите поиск: ничего не изменено.")
 
     def audit(self, kind: str, target: str, status: str, details=None):
         with self.db() as db:
@@ -680,13 +690,15 @@ class Store:
             db.execute("INSERT INTO notes (id,title,content,created,scope_id) VALUES (:id,:title,:content,:created,:scope_id) ON CONFLICT(id) DO UPDATE SET title=excluded.title,content=excluded.content", {**item, "scope_id": self.scope_id})
         return item
 
-    def save_task(self, title: str, kind: str, due: str | None, done: bool = False, item_id: str | None = None, recurrence: str | None = None, *, check_conversation: bool = False) -> dict:
+    def save_task(self, title: str, kind: str, due: str | None, done: bool = False, item_id: str | None = None, recurrence: str | None = None, *, check_conversation: bool = False, expected_revision: int | None = None) -> dict:
         item = dict(id=item_id or uuid.uuid4().hex, title=title, kind=kind, due=due, done=int(done), created=now(), recurrence=recurrence)
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             self._check_scope(db)
             if check_conversation and not db.execute("SELECT 1 FROM conversations WHERE id=? AND COALESCE(project_id,'')=?", (self.conversation_id, self.scope_id)).fetchone():
                 raise ValueError("Чат перемещён или удалён. Повторите просьбу в текущем пространстве.")
+            if item_id and expected_revision is not None:
+                self._check_task_snapshot(db, item_id, {"revision": expected_revision})
             if item_id and not db.execute("SELECT 1 FROM tasks WHERE id=? AND scope_id=?", (item_id, self.scope_id)).fetchone():
                 raise ValueError("Задача уже удалена или принадлежит другому проекту")
             self._write_task(db, item)
@@ -702,7 +714,7 @@ class Store:
             "INSERT INTO tasks (id,title,kind,due,done,created,scope_id,recurrence) VALUES (:id,:title,:kind,:due,:done,:created,:scope_id,:recurrence)"
             " ON CONFLICT(id) DO UPDATE SET title=excluded.title,kind=excluded.kind,due=excluded.due,done=excluded.done,"
             "notified=CASE WHEN tasks.due IS excluded.due AND tasks.recurrence IS excluded.recurrence AND tasks.kind=excluded.kind THEN tasks.notified ELSE 0 END,"
-            "recurrence=excluded.recurrence",
+            "recurrence=excluded.recurrence,revision=tasks.revision+1",
             {**item, "scope_id": self.scope_id}
         )
         if item["done"]:
@@ -773,7 +785,7 @@ class Store:
                 if task["recurrence"]:
                     rule = repeats.RepeatRule.model_validate_json(task["recurrence"])
                     next_dt = repeats.next_due(datetime.fromisoformat(task["due"]), rule, datetime.fromisoformat(current))
-                    db.execute("UPDATE tasks SET due=?,notified=0 WHERE id=?", (next_dt.astimezone(timezone.utc).isoformat(), task["id"]))
+                    db.execute("UPDATE tasks SET due=?,notified=0,revision=revision+1 WHERE id=?", (next_dt.astimezone(timezone.utc).isoformat(), task["id"]))
                 else:
                     db.execute("UPDATE tasks SET notified=1 WHERE id=?", (task["id"],))
             pending.extend(notifications.queue_calendar(db, current, quiet.database_active(db, datetime.fromisoformat(current))))

@@ -655,6 +655,7 @@ export async function stream(
   onEvent: (event: {
     type: string;
     mode?: string;
+    initiative_draft?: { category: "digest" | "feed"; clock?: string | null; timezone?: string | null; topic?: string | null } | null;
     action?: {
       action: string;
       status: string;

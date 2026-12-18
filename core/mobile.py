@@ -32,8 +32,8 @@ PRIVATE_NETWORKS = tuple(ipaddress.ip_network(item) for item in (
 MAX_REQUEST = 10 * 1024 * 1024 + 128 * 1024
 MOBILE_PORT = 48443
 ROUTES = {
-    "GET": (r"/conversations", r"/messages", r"/tasks", r"/notes", r"/device-context/capabilities"),
-    "POST": (r"/conversations", r"/chat", r"/chat/stop", r"/voice/transcribe", r"/voice/synthesize", r"/voice/stop", r"/tasks", r"/notes", r"/device-context/request", r"/device-context/handoff"),
+    "GET": (r"/conversations", r"/messages", r"/tasks", r"/notes", r"/device-context/capabilities", r"/initiative"),
+    "POST": (r"/conversations", r"/chat", r"/chat/stop", r"/voice/transcribe", r"/voice/synthesize", r"/voice/stop", r"/tasks", r"/notes", r"/device-context/request", r"/device-context/handoff", r"/initiative/events/[a-f0-9]{32}"),
     "PUT": (r"/tasks/[A-Za-z0-9_-]{1,64}", r"/notes/[A-Za-z0-9_-]{1,64}"),
     "DELETE": (r"/tasks/[A-Za-z0-9_-]{1,64}", r"/notes/[A-Za-z0-9_-]{1,64}"),
 }
@@ -308,7 +308,9 @@ class MobileGateway:
             return {"token": token, "device_id": entry["id"]}
 
         @app.get("/ping")
-        async def ping():
+        async def ping(request: Request):
+            if observed := getattr(self, "peer_observed", None):
+                await asyncio.to_thread(observed, request.state.peer_id)
             return {"ok": True}
 
         @app.api_route("/api/{target:path}", methods=["GET", "POST", "PUT", "DELETE"])

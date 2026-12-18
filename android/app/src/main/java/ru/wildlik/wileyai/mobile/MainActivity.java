@@ -1059,8 +1059,74 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private void showPcInitiative(JSONObject chosen, String eventId, String decision) {
+        if (chosen == null || chosen != profile) return;
+        closePcScreen();
+        final PcGateway.ScreenRead operation = gateway.new ScreenRead();
+        pcScreenRead = operation;
+        pingHandler.postDelayed(pcScreenTimeout, PcGateway.ScreenRead.TIMEOUT_MS);
+        pcScreenDialog = ui.dialog().setTitle("Инициатива ПК").setMessage("Получаю актуальные предложения…")
+                .setNegativeButton("Отмена", (dialog, which) -> closePcScreen())
+                .setOnCancelListener(dialog -> closePcScreen()).show();
+        background(() -> {
+            try {
+                if (eventId != null) operation.initiativeDecision(chosen, eventId, decision);
+                JSONArray events = operation.initiative(chosen);
+                List<JSONObject> visible = new ArrayList<>();
+                String mode = settings.preferences.getString("initiative_pc_mode", "off");
+                for (int i = 0; i < events.length(); i++) {
+                    JSONObject event = events.getJSONObject(i);
+                    String category = event.optString("category");
+                    if (mode.equals("minimal") && !category.equals("task")) continue;
+                    if (mode.equals("moderate") && !List.of("task", "digest", "feed").contains(category)) continue;
+                    if (!mode.equals("off")) visible.add(event);
+                }
+                onUi(() -> {
+                    if (pcScreenRead != operation || profile != chosen || !resumed || destroyed) return;
+                    closePcScreen();
+                    String[] titles = visible.stream().map(item -> item.optString("title")).toArray(String[]::new);
+                    AlertDialog.Builder list = ui.dialog().setTitle("Инициатива ПК");
+                    if (visible.isEmpty()) list.setMessage("Актуальных предложений нет.");
+                    else list.setItems(titles, (dialog, which) -> {
+                        JSONObject item = visible.get(which);
+                        String id = item.optString("id");
+                        String origin = item.optString("url").isBlank() ? item.optString("source") : item.optString("url");
+                        pcScreenDialog = ui.dialog().setTitle(item.optString("title"))
+                                .setMessage(item.optString("reason") + "\n" + origin + "\n" + item.optString("detail") + "\n" + item.optString("next"))
+                                .setPositiveButton("Принять", (d, w) -> showPcInitiative(chosen, id, "accepted"))
+                                .setNegativeButton("Отклонить", (d, w) -> showPcInitiative(chosen, id, "dismissed"))
+                                .setNeutralButton("Отложить", (d, w) -> showPcInitiative(chosen, id, "snoozed")).show();
+                    });
+                    pcScreenDialog = list.setNegativeButton("Закрыть", null).show();
+                });
+            } catch (Exception failure) {
+                onUi(() -> {
+                    if (pcScreenRead != operation || profile != chosen || !resumed || destroyed) return;
+                    closePcScreen();
+                    error(failure.getMessage());
+                });
+            }
+        });
+    }
+
+    private void choosePcInitiativeMode() {
+        String[] codes = {"off", "minimal", "moderate", "extended"};
+        String[] labels = {"Выключена", "Минимальная", "Умеренная", "Расширенная"};
+        String current = settings.preferences.getString("initiative_pc_mode", "off");
+        int selected = Math.max(0, java.util.Arrays.asList(codes).indexOf(current));
+        ui.dialog().setTitle("Предложения от ПК")
+                .setSingleChoiceItems(labels, selected, (dialog, which) -> {
+                    settings.preferences.edit().putString("initiative_pc_mode", codes[which]).apply();
+                    dialog.dismiss();
+                    showSection("pc");
+                }).setNegativeButton("Закрыть", null).show();
+    }
+
     private void renderPc(LinearLayout cards) {
         status = text(profile == null ? "Компьютер ещё не подключён" : "ПК сопряжён. Связь можно проверить ниже.", 16, ui.theme.accentText); cards.addView(status);
+        cards.addView(button("Режим инициативы ПК", this::choosePcInitiativeMode));
+        if (profile != null && !settings.preferences.getString("initiative_pc_mode", "off").equals("off"))
+            cards.addView(button("Показать предложения ПК", () -> showPcInitiative(profile, null, null)));
         if (profile == null) cards.addView(button("Подключить компьютер", () -> showPair("")));
         else {
             cards.addView(button("Проверить связь с ПК", this::checkPc));
@@ -1913,27 +1979,84 @@ public final class MainActivity extends Activity {
     }
     private static boolean taskDone(JSONObject item) { return item.optBoolean("done", false) || item.optInt("done", 0) != 0; }
     private void itemDetails(boolean tasks, JSONObject item) {
+        long revision = tasks ? item.optLong("revision", 0) : 0;
+        String endpoint = (tasks ? "/tasks/" : "/notes/") + item.optString("id") + "?conversation_id=" + Uri.encode(conversation)
+                + (revision > 0 ? "&revision=" + revision : "");
+        final JSONObject selected = profile;
+        String statusText = tasks ? (taskDone(item) ? "Выполнена" : "Не выполнена") : item.optString("content");
+        if (tasks && !item.isNull("due")) statusText += "\nСрок " + item.optString("due");
         AlertDialog.Builder dialog = ui.dialog().setTitle(item.optString("title"))
-                .setMessage(tasks ? (taskDone(item) ? "Выполнена" : "Не выполнена") : item.optString("content"))
-                .setPositiveButton("Закрыть", null)
+                .setMessage(statusText)
+                .setPositiveButton(tasks ? "Изменить срок" : "Закрыть",
+                        tasks ? (picker, option) -> editPcTaskSchedule(selected, endpoint, item) : null)
                 .setNegativeButton("Удалить", (d, w) -> ui.dialog().setMessage("Удалить эту запись?").setNegativeButton("Отмена", null).setPositiveButton("Удалить", (confirm, choice) -> background(() -> {
-                    try { jsonRequest((tasks ? "/tasks/" : "/notes/") + item.getString("id") + "?conversation_id=" + query(conversation), "DELETE", null); onUi(() -> note("Запись удалена")); }
+                    try {
+                        request(selected, "/api" + endpoint, "DELETE", null, "application/json");
+                        onUi(() -> note("Запись удалена"));
+                    }
                     catch (Exception e) { error(e.getMessage()); }
                 })).show());
         if (tasks) { dialog.setNeutralButton(taskDone(item) ? "Вернуть в работу" : "Выполнено", (d, w) -> background(() -> {
             try {
-                JSONObject body = new JSONObject().put("title", item.getString("title")).put("kind", item.optString("kind", "todo"))
-                        .put("due", item.isNull("due") ? JSONObject.NULL : item.opt("due")).put("done", !taskDone(item));
-                if (!item.isNull("recurrence")) {
-                    Object recurrence = item.opt("recurrence");
-                    body.put("recurrence", recurrence instanceof String ? new JSONObject((String) recurrence) : recurrence);
-                }
-                jsonRequest("/tasks/" + item.getString("id") + "?conversation_id=" + query(conversation), "PUT", body);
+                JSONObject body = pcTaskBody(item).put("done", !taskDone(item));
+                request(selected, "/api" + endpoint, "PUT", body.toString().getBytes(StandardCharsets.UTF_8), "application/json");
                 onUi(() -> note("Задача обновлена"));
             } catch (Exception e) { error(e.getMessage()); }
         })); }
         dialog.show();
     }
+    private JSONObject pcTaskBody(JSONObject item) throws Exception {
+        JSONObject body = new JSONObject().put("title", item.getString("title")).put("kind", item.optString("kind", "todo"))
+                .put("due", item.isNull("due") ? JSONObject.NULL : item.opt("due")).put("done", taskDone(item));
+        if (!item.isNull("recurrence")) {
+            Object recurrence = item.opt("recurrence");
+            body.put("recurrence", recurrence instanceof String ? new JSONObject((String) recurrence) : recurrence);
+        }
+        return body;
+    }
+
+    private void editPcTaskSchedule(JSONObject selected, String endpoint, JSONObject item) {
+        try {
+            JSONObject body = pcTaskBody(item);
+            JSONObject rule = body.optJSONObject("recurrence");
+            java.time.ZoneId zone = rule == null ? java.time.ZoneId.systemDefault()
+                    : java.time.ZoneId.of(rule.optString("timezone", "UTC"));
+            java.time.ZonedDateTime base = item.isNull("due") ? java.time.ZonedDateTime.now(zone)
+                    : java.time.OffsetDateTime.parse(item.getString("due")).atZoneSameInstant(zone);
+            android.app.DatePickerDialog date = new android.app.DatePickerDialog(this, (picker, year, month, day) -> {
+                android.app.TimePickerDialog time = new android.app.TimePickerDialog(this, (view, hour, minute) -> {
+                    java.time.LocalDateTime local = java.time.LocalDateTime.of(year, month + 1, day, hour, minute);
+                    List<java.time.ZoneOffset> offsets = zone.getRules().getValidOffsets(local);
+                    if (offsets.isEmpty()) {
+                        error("Выбранное местное время пропускается при переводе часов.");
+                        return;
+                    }
+                    if (offsets.size() != 1) {
+                        error("Это местное время повторяется при переводе часов. Выберите однозначное время.");
+                        return;
+                    }
+                    java.time.Instant due = local.toInstant(offsets.get(0));
+                    if (!due.isAfter(java.time.Instant.now())) {
+                        error("Выберите будущий срок.");
+                        return;
+                    }
+                    background(() -> {
+                        if (selected != profile) return;
+                        try {
+                            body.put("due", due.toString());
+                            request(selected, "/api" + endpoint, "PUT", body.toString().getBytes(StandardCharsets.UTF_8), "application/json");
+                            onUi(() -> note("Срок сохранён на ПК."));
+                        } catch (Exception failure) { error(failure.getMessage()); }
+                    });
+                }, base.getHour(), base.getMinute(), true);
+                time.setTitle("Время · " + zone.getId());
+                time.show();
+            }, base.getYear(), base.getMonthValue() - 1, base.getDayOfMonth());
+            date.setTitle("Дата · " + zone.getId());
+            date.show();
+        } catch (Exception failure) { error(failure.getMessage()); }
+    }
+
     private void createItem(boolean tasks) {
         LinearLayout form = vertical(); padded(form, 8); EditText name = field(tasks ? "Название задачи" : "Название заметки"); form.addView(name);
         EditText content = field("Текст заметки"); if (!tasks) { content.setMinLines(3); form.addView(content); }

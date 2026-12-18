@@ -71,6 +71,7 @@ import { CloudSpeechSettings } from "./voice/CloudSpeech";
 import { ChatGPTConnection } from "./ChatGPTConnection";
 import { CloudProviderGroups } from "./CloudProviderGroups";
 import { WindowTextPanel } from "./WindowTextPanel";
+import { InitiativePanel, type InitiativeDraft } from "./InitiativePanel";
 import { ScreenContextPanel } from "./ScreenContextPanel";
 import { MobilePanel } from "./MobilePanel";
 import { OpenVoiceSettings } from "./voice/OpenVoice";
@@ -265,6 +266,9 @@ export function App() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [screenReply, setScreenReply] = useState("");
+  const [initiativeDraft, setInitiativeDraft] = useState<InitiativeDraft | null>(null);
+  const [initiativeWindow] = useState(() => crypto.randomUUID());
+  const initiativeSequence = useRef(0);
   useEffect(() => {
     if (!screenReply) return;
     const timer = setTimeout(() => setScreenReply(""), 40_000);
@@ -546,6 +550,18 @@ export function App() {
     (typeof window.wiley.onAvatarState === "function"
       ? Boolean(character.voice)
       : legacySpeaking);
+  const foregroundBusy = busy || recording || speaking || conversation.active;
+  useEffect(() => {
+    if (!foregroundBusy) return;
+    const publish = (active: boolean) => {
+      void request("/initiative/foreground", "POST", {
+        window: initiativeWindow, busy: active, sequence: ++initiativeSequence.current,
+      }).catch(() => {});
+    };
+    publish(true);
+    const refresh = setInterval(() => publish(true), 30_000);
+    return () => { clearInterval(refresh); publish(false); };
+  }, [foregroundBusy, initiativeWindow]);
   const [voiceDownloading, setVoiceDownloading] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [searchKey, setSearchKey] = useState("");
@@ -1461,6 +1477,16 @@ export function App() {
         (event) => {
           if (chatId !== activeChatRef.current) return;
           if (controller.signal.aborted) return;
+          if (event.type === "initiative_preview") {
+            setNotice(event.text || "");
+            if (event.initiative_draft) {
+              setInitiativeDraft(event.initiative_draft);
+              setSettingsSection("search");
+              setTab("settings");
+            }
+            speech.cancel();
+            return;
+          }
           if (event.type === "screen_preview") {
             setScreenReply(event.text || "");
             speech.cancel();
@@ -4336,7 +4362,10 @@ export function App() {
                       setSearchKeyTouched(true);
                     }}
                   />
-                  {settingsSection === "search" && <NewsDigest/>}
+                  {settingsSection === "search" && <>
+                    <NewsDigest />
+                    <InitiativePanel idle={!busy && !recording && !speaking && !conversation.active} proposed={initiativeDraft} />
+                  </>}
                 </div>
                 <div
                   id="settings-panel-avatar"

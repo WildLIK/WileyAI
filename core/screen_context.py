@@ -98,6 +98,8 @@ def _filtered(raw):
 class ScreenContext:
     def __init__(self, mobile, settings, root, monitor, *, clock=time.monotonic):
         self.mobile, self.settings, self.root, self.monitor = mobile, settings, root, monitor
+        self.observed = None
+        self.revoked = None
         self.clock = clock
         self.mode = "off"
         self.until = 0.0
@@ -172,7 +174,8 @@ class ScreenContext:
 
         async def watch():
             while not task.done():
-                disconnected = (upload_complete is None or upload_complete.is_set()) and await request.is_disconnected()
+                disconnected = (request is not None and (upload_complete is None or upload_complete.is_set())
+                                and await request.is_disconnected())
                 if self.clock() >= self.until or disconnected or (yield_to_voice and self._voice_busy()):
                     task.cancel()
                     return
@@ -211,11 +214,26 @@ class ScreenContext:
             self.snapshot = Snapshot(reference, data, min(self.until, self.clock() + CONTEXT_TTL))
             self.timer = asyncio.get_running_loop().call_later(
                 max(0, self.snapshot.expires - self.clock()), self._clear_context)
+            if self.observed:
+                self.observed(reference, data)
             return data | {"ttl": max(0, int(self.snapshot.expires - self.clock()))}
         self._enabled()
         if self.mode not in {"once", "session"}:
             raise HTTPException(403, "Одноразовое разрешение уже использовано. Разрешите новый захват.")
         return await self._owned(read, request, 8, yield_to_voice=True)
+
+    async def probe_foreground(self, reference):
+        if self.mode != "session":
+            raise ValueError("Для повторного чтения нужен действующий сеанс UIA.")
+
+        async def read():
+            if screen_windows.foreground() != reference:
+                raise ValueError("Активное окно изменилось.")
+            screen_windows.application(reference, self.excluded)
+            with self.monitor.activity("screen:uia", {"name": "Контекст окна", "location": "local"}):
+                return _filtered(await screen_windows.inspect(reference))
+
+        return await self._owned(read, None, 5, yield_to_voice=True)
 
     async def ocr(self, request, language):
         self._enabled()
@@ -442,7 +460,10 @@ def install(app, mobile, store, root, monitor, paired_peer):
     @router.post("/screen/grant")
     async def grant(body: Grant, request: Request):
         desktop(request)
-        return screen.grant(body)
+        result = screen.grant(body)
+        if body.mode != "session" and screen.revoked:
+            screen.revoked()
+        return result
 
     @router.post("/screen/read")
     async def read(request: Request):
@@ -458,6 +479,8 @@ def install(app, mobile, store, root, monitor, paired_peer):
     async def clear_context(request: Request):
         desktop(request)
         screen._clear_context()
+        if screen.revoked:
+            screen.revoked()
         if screen.operation:
             screen.operation.cancel()
         return {"ok": True}

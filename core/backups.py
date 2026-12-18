@@ -690,6 +690,12 @@ class Backups:
                     rows = [{**row, **{key: json.dumps(row[key], ensure_ascii=False) for key in ("to_addresses", "cc_addresses", "bcc_addresses", "attachments")}} for row in rows]
                 if rows:
                     db.executemany(f"INSERT INTO {name} ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})", [tuple(row[column] for column in columns) for row in rows])
+            # Receipts from the previously restored task state must expire.
+            db.execute("UPDATE tasks SET revision=?", (int(datetime.now(timezone.utc).timestamp() * 1_000_000),))
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='initiative_config'").fetchone():
+                db.execute("""UPDATE initiative_config SET body=json_set(body,'$.mode','off',
+                    '$.revision',json_extract(body,'$.revision')+1) WHERE id=1""")
+                db.execute("UPDATE initiative_event SET state='withdrawn' WHERE state='open'")
             from .peer_memory import revoke_all
             revoke_all(db)
             rebuild_document_index(db)

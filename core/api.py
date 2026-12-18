@@ -40,12 +40,13 @@ from .memory_transfer import MAX_ENVELOPE_BYTES, MemoryTransfer
 from .window_text import install as install_window_text
 from . import screen_context
 from .models import ModelJobs
-from .storage import Store
+from .storage import Store, TaskConflict
 from .voice import Voice
 from .smart_turn import SmartTurn
 from .mobile import MobileGateway
 from .capabilities import catalog as capabilities_catalog
 from .scheduler import run_scheduler
+from . import initiative as proactive
 from .workflows import Workflows
 from .repeats import RepeatRule
 from .calendar import Calendar, EventBody, OccurrenceBody
@@ -374,7 +375,7 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
         # keeping the active one and the rollback candidate.
         await asyncio.to_thread(prune_components, root)
         calendar_reading = asyncio.create_task(google.run_auto())
-        scheduler = asyncio.create_task(run_scheduler(store, background))
+        scheduler = asyncio.create_task(run_scheduler(store, background, initiative=initiative))
         monitoring = asyncio.create_task(monitor.run())
         speech_resources = asyncio.create_task(run_idle_resources(store, voice))
         updating = asyncio.create_task(updates.run()) if os.environ.get("WILEYAI_TEST") != "1" else None
@@ -394,6 +395,7 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
                 updating.cancel()
                 await asyncio.gather(updating, return_exceptions=True)
             await asyncio.gather(scheduler, monitoring, speech_resources, return_exceptions=True)
+            await initiative.close()
             await components.cancel()
             await jobs.close()
             await semantic.close()
@@ -411,7 +413,11 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
     from . import peer_memory
     peer_memory.attach(app, mobile, store)
     from . import news_digest
-    news_digest.attach(app, store)
+    initiative = proactive.Initiative(store, monitor, mobile)
+    initiative.digest = news_digest.attach(app, store)
+    proactive.attach(app, initiative, paired_peer)
+    app.state.initiative = initiative
+    mobile.peer_observed = initiative.peer_activity
     from . import research_runs
     research_runs.attach(app, store)
     app.state.google_calendar = google
@@ -467,6 +473,9 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
     install_window_text(app, store, root)
     screen = screen_context.install(app, mobile, store, root, monitor, paired_peer)
     app.state.screen_context = screen
+    initiative.screen_probe = screen.probe_foreground
+    screen.observed = initiative.observed_screen
+    screen.revoked = initiative.stop_screen
     service_validation = app.exception_handlers.get(RequestValidationError, request_validation_exception_handler)
 
     @app.exception_handler(RequestValidationError)
@@ -914,6 +923,7 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
         if chat_lock.locked():
             raise HTTPException(409, "Дождитесь ответа или остановите генерацию перед восстановлением")
         async with chat_lock:
+            await initiative.close()
             operation = asyncio.create_task(asyncio.to_thread(backups.restore, body.ticket, body.connections, body.aliases))
             try:
                 try:
@@ -923,6 +933,10 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
                     raise
             except sqlite3.Error as error:
                 raise ValueError("Не удалось записать восстановленные данные. Изменения отменены; проверьте доступ к диску и свободное место") from error
+
+            finally:
+                with store.db() as db:
+                    initiative.policy = initiative.read_policy(db)
 
     @app.get("/catalog")
     def catalog():
@@ -1000,28 +1014,36 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
     def tasks(conversation_id: str | None = None):
         return store.for_chat(conversation_id).list("tasks", 500)
 
-    def write_task(body: TaskBody, item_id: str | None = None, conversation_id: str | None = None):
+    def write_task(body: TaskBody, item_id: str | None = None, conversation_id: str | None = None, revision: int | None = None):
         if body.due is not None and body.due.tzinfo is None:
             raise HTTPException(400, "Передайте время с часовым поясом")
         if body.kind != "todo" and body.due is None:
             raise HTTPException(400, "Для напоминания, таймера или будильника нужно время")
         due = body.due.astimezone(timezone.utc).isoformat() if body.due else None
         recurrence = body.recurrence.model_dump_json(exclude_defaults=True) if body.recurrence else None
-        return store.for_chat(conversation_id).save_task(body.title, body.kind, due, body.done, item_id, recurrence)
+        try:
+            return store.for_chat(conversation_id).save_task(body.title, body.kind, due, body.done, item_id, recurrence,
+                                                              expected_revision=revision)
+        except TaskConflict as error:
+            raise HTTPException(409, str(error)) from None
 
     @app.post("/tasks")
     def new_task(body: TaskBody, conversation_id: str | None = None):
         return write_task(body, conversation_id=conversation_id)
 
     @app.put("/tasks/{item_id}")
-    def edit_task(item_id: str, body: TaskBody, conversation_id: str | None = None):
-        if store.for_chat(conversation_id).task(item_id) is None:
+    def edit_task(item_id: str, body: TaskBody, conversation_id: str | None = None,
+                  revision: int | None = Query(default=None, ge=1)):
+        if revision is None and store.for_chat(conversation_id).task(item_id) is None:
             raise HTTPException(404, "Задача не найдена")
-        return write_task(body, item_id, conversation_id)
+        return write_task(body, item_id, conversation_id, revision)
 
     @app.delete("/tasks/{item_id}")
-    def delete_task(item_id: str, conversation_id: str | None = None):
-        store.for_chat(conversation_id).remove("tasks", item_id)
+    def delete_task(item_id: str, conversation_id: str | None = None, revision: int | None = Query(default=None, ge=1)):
+        try:
+            store.for_chat(conversation_id).remove("tasks", item_id, expected_revision=revision)
+        except TaskConflict as error:
+            raise HTTPException(409, str(error)) from None
         return {"ok": True}
 
     @app.get("/notifications")
@@ -2000,6 +2022,31 @@ def create_app(root: Path = DATA_DIR, token: str | None = None) -> FastAPI:
         if memory_privacy.contains_secret(body.text):
             raise HTTPException(400, "В сообщении обнаружены учётные данные. Уберите их перед отправкой.")
         current = store.settings()
+        proactive_intent = proactive.chat_intent(body.text, current.name)
+        if proactive_intent and not body.document_ids and not body.web_search and not body.full_document:
+            async def initiative_preview():
+                if proactive_intent == "tasks":
+                    scoped = store.for_chat(body.conversation_id)
+                    tasks = [row for row in scoped.list("tasks", 100) if not row["done"]]
+                    answer = ("Осталось задач: " + str(len(tasks)) + ".\n" + "\n".join(
+                        "• " + row["title"] for row in tasks[:8])) if tasks else "В этом пространстве открытых задач нет."
+                elif proactive_intent == "digest":
+                    clock = proactive.draft_clock(body.text)
+                    answer = ("Проверьте время и выберите ленты. Расписание вступит в силу после сохранения."
+                              if clock else "Во сколько готовить сводку и по какому часовому поясу? Выберите также ленты.")
+                else:
+                    answer = "Какую ленту отслеживать? Выберите её в разделе «Поиск → Инициатива» и включите категорию «Новые материалы»."
+                draft = None
+                if proactive_intent == "digest":
+                    topic = re.search(r"сводку новостей\s+([^,.;?!]{2,64})[.?! ]*$", body.text, re.I)
+                    draft = {"category": "digest", "clock": clock, "timezone": body.timezone,
+                             "topic": topic[1].strip() if topic else None}
+                elif proactive_intent == "feed":
+                    draft = {"category": "feed"}
+                yield event("initiative_preview", text=answer, initiative_draft=draft if not paired_peer(request) else None)
+                yield event("done")
+            return StreamingResponse(initiative_preview(), media_type="text/event-stream",
+                                     headers={"Cache-Control": "no-store"})
         screen_mode = screen_context.screen_intent(body.text, current.name)
         if screen_mode and not body.document_ids and not body.web_search and not body.full_document:
             async def screen_reply():

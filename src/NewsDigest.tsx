@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { request } from "./api";
 
-type Feed = {id:string; url:string; category:string; checked:string|null; error:number};
+type Feed = {id:string; url:string; category:string; checked:string|null; fetched:string|null; error:number};
 type Story = {id:string; title:string; url:string; category:string; summary:string; published:string|null};
 type Digest = {sources:Feed[];items:Story[]};
 const scheduleKey = "wileyai-digest-on-open-hour";
@@ -48,7 +48,8 @@ export function NewsDigest() {
     <button type="button" disabled={busy || !url.trim()} onClick={()=>void perform("/digest/sources","POST",{url,category})}>Добавить ленту</button>
     {data.sources.map(s => <div className="installed-row" key={s.id}>
       <span>{s.category && s.category+" · "}{s.url} {s.error ? " · обновление не удалось" : ""}
-        {s.checked && <small> · {new Date(s.checked).toLocaleString()}</small>}</span>
+        {s.checked && <small> · Попытка {new Date(s.checked).toLocaleString()}</small>}
+        {s.error && <small> · {s.fetched ? "Кэш с " + new Date(s.fetched).toLocaleString() : "Кэш отсутствует"}</small>}</span>
       <button type="button" disabled={busy} onClick={()=>void perform("/digest/sources/"+s.id,"DELETE")}>Убрать ленту</button>
     </div>)}
     <label>При открытии дайджеста

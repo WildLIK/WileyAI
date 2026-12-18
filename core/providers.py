@@ -92,7 +92,7 @@ async def list_models(settings: Settings) -> list[dict]:
     return [{"id": item["id"], "size": 0} for item in data.get("data", [])]
 
 
-async def chat(settings: Settings, messages: list[dict], output_schema: dict | None = None, *, max_tokens: int | None = None, diagnostics: dict | None = None, private_context_root=None) -> AsyncIterator[str]:
+async def chat(settings: Settings, messages: list[dict], output_schema: dict | None = None, *, max_tokens: int | None = None, diagnostics: dict | None = None, private_context_root=None, keep_alive=None) -> AsyncIterator[str]:
     from .memory_privacy import contains_secret, verified_local
     from .private_generation import required_root, route_check
     private_context_root = private_context_root or required_root.get()
@@ -128,6 +128,8 @@ async def chat(settings: Settings, messages: list[dict], output_schema: dict | N
     if settings.provider == "ollama":
         endpoint = "api/chat"
         body = {"model": settings.model, "messages": messages, "stream": True, "options": {"num_ctx": settings.context_tokens, "num_predict": response_limit(settings), "temperature": settings.temperature}, "keep_alive": {"eco": "1m", "balanced": "5m", "quality": "15m"}[settings.profile]}
+        if keep_alive is not None:
+            body["keep_alive"] = keep_alive
         if max_tokens is not None: body["options"]["num_predict"] = max(1, min(response_limit(settings), max_tokens))
         if "qwen3" in settings.model.casefold():
             body["think"] = False

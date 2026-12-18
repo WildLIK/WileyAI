@@ -216,6 +216,8 @@ class Workflows:
             return self._move_task(task, (move or implicit_move)[1], state, now, remember)
 
         cancel = re.fullmatch(r"(?:отмени|удали) (?:это |эту |этот |последнее |последнюю |последний )?(напоминание|задачу|таймер|будильник)", normalized)
+        if cancel is None:
+            cancel = re.fullmatch(r"отключи (?:это )?(напоминание)", normalized)
         complete = re.fullmatch(r"(?:отметь (?:эту )?задачу (?:выполненной|завершенной)|задача выполнена|я это сделал|я это сделала)", normalized)
         cancel_series = re.fullmatch(r"(?:отмени|удали|убери|отключи) (?:повтор|серию|повторение|повторения|повторяющееся напоминание|расписание)(?: (?:напоминания|задачи|этого|этой))?", normalized)
         if cancel or complete or cancel_series:

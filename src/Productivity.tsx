@@ -16,7 +16,12 @@ type Task = {
   done: boolean;
   created: string;
   recurrence: string | null;
+  revision?: number;
 };
+
+function taskPath(id: string, revision?: number) {
+  return "/tasks/" + id + (revision ? "?revision=" + revision : "");
+}
 type RepeatRule = {
   rule: "daily" | "weekdays" | "weekly";
   weekday?: number;
@@ -93,6 +98,7 @@ export function Productivity({
   const [due, setDue] = useState("");
   const [minutes, setMinutes] = useState(5);
   const [editing, setEditing] = useState<string | null>(null);
+  const editRevision = useRef<number | undefined>(undefined);
   const [repeat, setRepeat] = useState<"none" | RepeatRule["rule"]>("none");
   const [repeatDays, setRepeatDays] = useState<number[]>([
     (new Date().getDay() + 6) % 7,
@@ -107,17 +113,25 @@ export function Productivity({
       return readTaskInitiative(null);
     }
   });
+  const [managedInitiative, setManagedInitiative] = useState<boolean | undefined>(undefined);
+  useEffect(() => {
+    if (mode !== "tasks" || !initiative.enabled) return;
+    const controller = new AbortController();
+    void request<{ managed: boolean }>("/initiative/task-policy", "GET", undefined, controller.signal)
+      .then(value => setManagedInitiative(value.managed)).catch(() => {});
+    return () => controller.abort();
+  }, [mode, initiative.enabled, request]);
   const busy = useRef(false);
   const [lastBoundary, setLastBoundary] = useState(0);
   useEffect(() => {
-    if (mode !== "tasks" || !initiative.enabled) return;
+    if (mode !== "tasks" || !initiative.enabled || managedInitiative !== false) return;
     const now = Date.now();
     const next = nextSuggestionChange(tasks, initiative, now);
     if (next === null) return;
     const timer = window.setTimeout(() => setLastBoundary(Date.now()),
       Math.min(2147483647, Math.max(1, next - now)));
     return () => window.clearTimeout(timer);
-  }, [tasks, initiative, mode, lastBoundary]);
+  }, [tasks, initiative, mode, lastBoundary, managedInitiative]);
   const channel = useRef<BroadcastChannel | null>(null);
   const load = useCallback(async () => {
     if (mode === "tasks") setTasks(await request("/tasks"));
@@ -166,7 +180,7 @@ export function Productivity({
     }
   }
   const suggested =
-    mode === "tasks" && !working && !editing && !title.trim()
+    mode === "tasks" && managedInitiative === false && !working && !editing && !title.trim()
       ? getTaskSuggestion(tasks, initiative, Date.now())
       : null;
   const run = async (action: () => Promise<void>) => {
@@ -222,7 +236,7 @@ export function Productivity({
             ? new Date(due).toISOString()
             : null;
       await request(
-        editing ? "/tasks/" + editing : "/tasks",
+        editing ? taskPath(editing, editRevision.current) : "/tasks",
         editing ? "PUT" : "POST",
         { title, kind, due: timestamp, done: taskDone, recurrence },
       );
@@ -244,6 +258,7 @@ export function Productivity({
       onError(error);
       return;
     }
+    editRevision.current = task.revision;
     setEditing(task.id);
     setTitle(task.title);
     setKind(task.kind);
@@ -537,7 +552,7 @@ export function Productivity({
                   className="subtle"
                   onClick={() =>
                     run(async () => {
-                      await request("/tasks/" + task.id, "PUT", {
+                      await request(taskPath(task.id, task.revision), "PUT", {
                         title: task.title,
                         kind: task.kind,
                         due: task.due,
@@ -563,7 +578,7 @@ export function Productivity({
                   className="subtle danger"
                   onClick={() =>
                     run(async () => {
-                      await request("/tasks/" + task.id, "DELETE");
+                      await request(taskPath(task.id, task.revision), "DELETE");
                       await load();
                     })
                   }

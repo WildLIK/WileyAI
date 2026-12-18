@@ -87,6 +87,10 @@ final class PcGateway {
         }
 
         private JSONObject exchange(JSONObject config, String route, JSONObject payload) throws Exception {
+            return exchange(config, route, payload, 4096);
+        }
+
+        private JSONObject exchange(JSONObject config, String route, JSONObject payload, int maximum) throws Exception {
             return withConnection(config, route, payload == null ? "GET" : "POST", connection -> {
                 active = connection;
                 try {
@@ -106,7 +110,7 @@ final class PcGateway {
                     }
                     try {
                         checked(connection);
-                        String answer = new String(read(connection.getInputStream(), 4096), StandardCharsets.UTF_8);
+                        String answer = new String(read(connection.getInputStream(), maximum), StandardCharsets.UTF_8);
                         if (cancelled || System.nanoTime() >= deadline) throw new ApiException("Запрос экрана отменён или истёк.");
                         return new JSONObject(answer);
                     } catch (ApiException exception) {
@@ -119,6 +123,17 @@ final class PcGateway {
                     active = null;
                 }
             });
+        }
+
+        JSONArray initiative(JSONObject config) throws Exception {
+            JSONArray items = exchange(config, "/api/initiative", null, 24 * 1024).getJSONArray("events");
+            if (items.length() > 10) throw new ApiException("Слишком много предложений.");
+            return items;
+        }
+
+        void initiativeDecision(JSONObject config, String id, String action) throws Exception {
+            if (!id.matches("[0-9a-f]{32}")) throw new ApiException("Некорректное предложение.");
+            exchange(config, "/api/initiative/events/" + id, new JSONObject().put("action", action));
         }
 
         private JSONObject capability(JSONObject config) throws Exception {
