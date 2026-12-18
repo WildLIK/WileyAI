@@ -383,8 +383,16 @@ class Initiative:
             digest_slot = ""
             if self._allowed(policy, moment, "digest") and policy.clock:
                 due = wall_time(local.date(), datetime.strptime(policy.clock, "%H:%M").time(), local.tzinfo)
-                if due is not None and due.astimezone(timezone.utc) <= moment and self._slot(db, "digest", local.date().isoformat()):
-                    digest_slot = local.date().isoformat()
+                if due is not None and due.astimezone(timezone.utc) <= moment:
+                    day = local.date().isoformat()
+                    complete = db.execute("SELECT slot FROM initiative_clock WHERE kind='digest'").fetchone()
+                    attempted = db.execute("SELECT slot FROM initiative_clock WHERE kind='digest_attempt'").fetchone()
+                    first = day + ":1"
+                    final = day + ":2"
+                    if (not complete or day > complete[0]) and (not attempted or attempted[0] < final):
+                        # One recovery attempt is available after interruption, even after restart.
+                        self._slot(db, "digest_attempt", final if attempted and attempted[0] == first else first)
+                        digest_slot = day
             previous = db.execute("SELECT slot FROM initiative_clock WHERE kind='feed'").fetchone()
             feed_due = self._allowed(policy, moment, "feed") and (
                 previous is None or stamp >= int(previous[0]) + policy.interval_minutes * 60)
@@ -467,6 +475,8 @@ class Initiative:
                     self._emit(db, "digest", signature("digest", digest_slot), source="Выбранные RSS/Atom",
                                moment=moment, expiry=moment + timedelta(hours=16), title="Сводка по выбранным лентам",
                                detail=digest_text, reference=context)
+                if digest_slot:
+                    self._slot(db, "digest", digest_slot)
             self.metrics["digest_ms"] = round((self.monotonic() - began) * 1000)
 
     async def _model_summary(self, entries):

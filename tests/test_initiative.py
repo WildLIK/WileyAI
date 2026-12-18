@@ -203,9 +203,21 @@ def test_voice_pressure_and_policy_revocation_cancel_worker(stand, monkeypatch):
             await client.post("/initiative/foreground", json={"window":window,"busy":False,"sequence":3})
             await client.post("/initiative/foreground", json={"window":window,"busy":True,"sequence":2})
             assert not feature.user_busy()
-            await client.put("/initiative", json=policy(feature, mode="off"))
-            assert not feature.snapshot()["events"]
             await feature.close()
+
+            async def available(url, *_args):
+                return url, "application/rss+xml", "", feed_document(state.moment)
+
+            monkeypatch.setattr(webfetch, "read", available)
+            restarted = create_app(feature.store.root, AUTH).state.initiative
+            restarted.now, restarted.monotonic = feature.now, feature.monotonic
+            await restarted._run(restarted.policy)
+            [published] = restarted.snapshot()["events"]
+            assert published["category"] == "digest"
+            await restarted._run(restarted.policy)
+            assert [row["id"] for row in restarted.snapshot()["events"]] == [published["id"]]
+            await client.put("/initiative", json=policy(feature, mode="off"))
+            assert not restarted.snapshot()["events"]
 
     asyncio.run(scenario())
 
