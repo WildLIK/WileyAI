@@ -320,13 +320,18 @@ class MobileGateway:
                 return JSONResponse({"detail": "Эта функция недоступна с телефона"}, status_code=403)
             headers = {"Authorization": "Bearer " + self.secret, "X-Wiley-Device-Scope": "paired-pc",
                        "X-Wiley-Peer-Id": request.state.peer_id}
-            if content_type := request.headers.get("content-type"):
+            # Android's HTTPS stack can add a form Content-Type to a bodyless DELETE.
+            empty_delete = (request.method == "DELETE"
+                            and request.headers.get("content-length", "0") == "0"
+                            and not request.headers.get("transfer-encoding"))
+            content_type = request.headers.get("content-type")
+            if content_type and not empty_delete:
                 if not content_type.startswith(("application/json", "multipart/form-data;")):
                     return JSONResponse({"detail": "Недопустимый формат запроса"}, status_code=415)
                 headers["Content-Type"] = content_type
             try:
                 outbound = self.client.build_request(request.method, path, params=request.query_params, headers=headers,
-                                                     content=await request.body())
+                                                     content=b"" if empty_delete else await request.body())
                 response = await self.client.send(outbound, stream=True)
             except httpx.HTTPError:
                 return JSONResponse({"detail": "Ядро WileyAI недоступно на компьютере"}, status_code=503)

@@ -88,6 +88,15 @@ def test_pairing_private_peer_authentication_proxy_and_revoke(tmp_path):
             assert response.status_code == 200 and "Привет" in response.text
             assert calls[-1].headers["authorization"] != "Bearer " + token
             assert (await phone.get("/api/settings", headers=headers)).status_code == 403
+            android_headers = headers | {"Content-Type": "application/x-www-form-urlencoded", "Content-Length": "0"}
+            deleted = await phone.delete("/api/tasks/fixture", params={"revision": 7}, headers=android_headers)
+            assert deleted.status_code == 200
+            assert calls[-1].method == "DELETE" and calls[-1].url.path == "/tasks/fixture"
+            assert calls[-1].url.params["revision"] == "7" and not calls[-1].content
+            assert "content-type" not in calls[-1].headers
+            blocked = await phone.request("DELETE", "/api/tasks/fixture", headers=headers,
+                                          data={"unexpected": "body"})
+            assert blocked.status_code == 415
             assert (await phone.get("/ping", headers=headers)).json() == {"ok": True}
             assert (await phone.get("/ping")).status_code == 401
             assert (await phone.get("/api/conversations", headers=headers | {"Origin": "https://attacker.test"})).status_code == 403
